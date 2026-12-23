@@ -8,7 +8,7 @@ Only the latest release on the primary branch receives security updates and fixe
 
 If you discover a security issue, please report it privately before disclosing it publicly:
 
-- Email: `[Contact Email]`
+- Email: `vinothdvino1984@gmail.com`
 - Include: a clear description of the issue, reproduction steps, affected route or file, and potential impact.
 - Avoid including real API keys, private student manuscripts, or personal data in your report.
 
