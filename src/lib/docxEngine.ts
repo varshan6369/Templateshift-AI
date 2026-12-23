@@ -135,6 +135,15 @@ export async function parseDocxArrayBuffer(
   const documentXml = await readSafeZipEntryText(docEntry, 'word/document.xml');
   rawXmlEntries['word/document.xml'] = documentXml;
 
+  const stylesEntry = zip.file('word/styles.xml');
+  if (stylesEntry) {
+    try {
+      rawXmlEntries['word/styles.xml'] = await readSafeZipEntryText(stylesEntry, 'word/styles.xml');
+    } catch {
+      // Optional inspection only; ignore unreadable styles.xml
+    }
+  }
+
   const docParsed = parseWordXmlPart(documentXml, 'word/document.xml', 'document', 'doc');
 
   // Parse headers and footers for optional topic title updates (never alter locked institution names)

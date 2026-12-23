@@ -442,7 +442,7 @@ export interface SessionProject {
   model: string;
   accuracyMode: AccuracyMode;
   enableSearchGrounding: boolean;
-  concurrency: 1 | 2;
+  concurrency: 1 | 2 | 3 | 4;
   pacingDelayMs?: 0 | 1500 | 3000 | 5000;
   topic: TopicConfig;
   references: ReferenceFile[];

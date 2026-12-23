@@ -52,6 +52,7 @@ import {
   selectRelevantChunks,
 } from './lib/audit';
 import { verifyDocumentPrecision } from './lib/precisionVerifier';
+import { buildRewriteBatches, isLexicalUnit } from './lib/sectionBuilder';
 import {
   ApiClientError,
   buildGroundingSummaryApi,
@@ -144,7 +145,7 @@ interface StoredTabDraft {
   model: string;
   accuracyMode: AccuracyMode;
   enableSearchGrounding: boolean;
-  concurrency: 1 | 2;
+  concurrency: 1 | 2 | 3 | 4;
   pacingDelayMs: 0 | 1500 | 3000 | 5000;
   topic: TopicConfig;
   references: ReferenceFile[];
@@ -201,10 +202,13 @@ export default function App() {
   const [enableSearchGrounding, setEnableSearchGrounding] = useState<boolean>(
     () => restored?.enableSearchGrounding ?? true
   );
-  const [concurrency, setConcurrency] = useState<1 | 2>(() => (restored?.concurrency === 2 ? 2 : 1));
+  const [concurrency, setConcurrency] = useState<1 | 2 | 3 | 4>(() => {
+    const c = restored?.concurrency;
+    return c === 1 || c === 2 || c === 3 || c === 4 ? c : 2;
+  });
   const [pacingDelayMs, setPacingDelayMs] = useState<0 | 1500 | 3000 | 5000>(() => {
     const p = restored?.pacingDelayMs;
-    return p === 0 || p === 1500 || p === 3000 || p === 5000 ? p : 1500;
+    return p === 0 || p === 1500 || p === 3000 || p === 5000 ? p : 0;
   });
 
   const [connectionStatus, setConnectionStatus] = useState<{
@@ -288,6 +292,9 @@ export default function App() {
   const [isBuildingGrounding, setIsBuildingGrounding] = useState(false);
   const [isSearchingMore, setIsSearchingMore] = useState(false);
   const [isRunningAll, setIsRunningAll] = useState(false);
+  const [isRunningPipeline, setIsRunningPipeline] = useState(false);
+  const [pipelineStatusText, setPipelineStatusText] = useState('');
+  const [isBulkRewritingFlagged, setIsBulkRewritingFlagged] = useState(false);
   const [isFixingLeakage, setIsFixingLeakage] = useState(false);
   const [isExportingDocx, setIsExportingDocx] = useState(false);
   const [hasModelUnavailableError, setHasModelUnavailableError] = useState(false);
@@ -414,6 +421,8 @@ export default function App() {
     return verifyDocumentPrecision(template, manifest, rewrittenTexts, evidenceCards, references);
   }, [template, manifest, rewrittenTexts, evidenceCards, references]);
 
+  const allReferenceChunks = useMemo(() => chunkReferenceFiles(references), [references]);
+
   useEffect(() => {
     if (template && template.sections.length > 0 && !selectedSectionId) {
       setSelectedSectionId(template.sections[0].id);
@@ -530,8 +539,8 @@ export default function App() {
     }
   };
 
-  const handleGenerateManifest = async () => {
-    if (!template) return;
+  const handleGenerateManifest = async (): Promise<PreservationManifest | null> => {
+    if (!template) return null;
     setErrorBanner(null);
     setIsGeneratingManifest(true);
     try {
@@ -550,6 +559,7 @@ export default function App() {
         1,
         `Locked ${built.lockedEntities.length} names and flagged ${built.bannedTerms.length} old-topic words to remove.`
       );
+      return built;
     } catch (err) {
       if (err instanceof ApiClientError && err.code === 'model_unavailable') {
         setHasModelUnavailableError(true);
@@ -557,12 +567,13 @@ export default function App() {
       const msg = err instanceof Error ? err.message : 'Template scan failed.';
       setErrorBanner(msg);
       pushLog('error', 1, msg);
+      return null;
     } finally {
       setIsGeneratingManifest(false);
     }
   };
 
-  const handleBuildGrounding = async () => {
+  const handleBuildGrounding = async (): Promise<EvidenceCard[] | null> => {
     setErrorBanner(null);
     setSearchNotice(null);
     setIsBuildingGrounding(true);
@@ -585,6 +596,7 @@ export default function App() {
           ? `Built Evidence Sheet with ${result.grounding.evidenceCards.length} card(s) (live web search quota unavailable — verify citations).`
           : `Built Evidence Sheet with ${result.grounding.evidenceCards.length} verified card(s).`
       );
+      return result.grounding.evidenceCards;
     } catch (err) {
       if (err instanceof ApiClientError && err.code === 'model_unavailable') {
         setHasModelUnavailableError(true);
@@ -592,6 +604,7 @@ export default function App() {
       const msg = err instanceof Error ? err.message : 'Could not build Evidence Sheet.';
       setErrorBanner(msg);
       pushLog('error', 2, msg);
+      return null;
     } finally {
       setIsBuildingGrounding(false);
     }
@@ -696,7 +709,11 @@ export default function App() {
   const rewriteSingleSectionInternal = async (
     sectionId: string,
     signal?: AbortSignal,
-    rewriteMode: RewriteMode = 'rewrite'
+    rewriteMode: RewriteMode = 'rewrite',
+    overrides?: {
+      manifestOverride?: PreservationManifest | null;
+      evidenceCardsOverride?: EvidenceCard[];
+    }
   ): Promise<void> => {
     if (!template) return;
     const section = template.sections.find((s) => s.id === sectionId);
@@ -709,7 +726,9 @@ export default function App() {
     }
 
     const unitIdSet = new Set(section.unitIds);
-    const units = template.units.filter((u) => unitIdSet.has(u.id) && !u.locked);
+    const units = template.units.filter(
+      (u) => unitIdSet.has(u.id) && !u.locked && isLexicalUnit(u.text)
+    );
     if (units.length === 0) {
       updateSectionStatus(sectionId, { status: 'skipped', lastError: undefined });
       return;
@@ -717,83 +736,106 @@ export default function App() {
 
     updateSectionStatus(sectionId, { status: 'processing', lastError: undefined });
 
-    const lockedEntities = (manifest?.lockedEntities ?? [])
-      .filter((e) => e.locked && (manifest?.keepExactNamesLocked ?? true))
+    const effectiveManifest =
+      overrides?.manifestOverride !== undefined ? overrides.manifestOverride : manifest;
+    const effectiveCards =
+      overrides?.evidenceCardsOverride !== undefined ? overrides.evidenceCardsOverride : evidenceCards;
+
+    const lockedEntities = (effectiveManifest?.lockedEntities ?? [])
+      .filter((e) => e.locked && (effectiveManifest?.keepExactNamesLocked ?? true))
       .map((e) => e.value);
 
-    const bannedTerms = (manifest?.bannedTerms ?? [])
+    const bannedTerms = (effectiveManifest?.bannedTerms ?? [])
       .filter((b) => b.active)
       .map((b) => b.term);
 
-    const allChunks = chunkReferenceFiles(references);
     const selectedChunks = selectRelevantChunks(
-      allChunks,
+      allReferenceChunks,
       `${topic.title} ${section.title} ${units.slice(0, 4).map((u) => u.text).join(' ')}`,
       5,
       7000
     );
 
-    const approvedEvidence = evidenceCards.filter((c) => c.included);
+    const approvedEvidence = effectiveCards.filter((c) => c.included);
 
     try {
-      // Smaller batches keep Gemini fast and prevent truncation on long thesis chapters
-      const batchSize = 8;
+      const unitBatches = buildRewriteBatches(units, 20, 12_000);
+      const batchWaveSize = pacingDelayMs === 0 ? Math.min(concurrency, 2) : 1;
       let totalUpdated = 0;
 
-      for (let i = 0; i < units.length; i += batchSize) {
+      for (let i = 0; i < unitBatches.length; i += batchWaveSize) {
         if (signal?.aborted) {
           throw new DOMException('Aborted', 'AbortError');
         }
-        const batch = units.slice(i, i + batchSize).map((u) => ({
-          id: u.id,
-          kind: u.kind,
-          wordCount: u.wordCount,
-          scriptHint: u.scriptHint,
-          text:
-            rewriteMode === 'rewrite'
-              ? u.text
-              : rewrittenTexts[u.id] ?? u.text,
-        }));
+        const wave = unitBatches.slice(i, i + batchWaveSize);
+        const waveResults = await Promise.all(
+          wave.map(async (rawBatch) => {
+            const batch = rawBatch.map((u) => ({
+              id: u.id,
+              kind: u.kind,
+              wordCount: u.wordCount,
+              scriptHint: u.scriptHint,
+              text:
+                rewriteMode === 'rewrite'
+                  ? u.text
+                  : rewrittenTexts[u.id] ?? u.text,
+            }));
 
-        const res = await rewriteSectionUnitsApi(
-          {
-            model,
-            accuracyMode,
-            enableSearchGrounding,
-            rewriteMode,
-            sectionTitle: section.title,
-            sectionKind: section.kind,
-            topic,
-            lockedEntities,
-            bannedTerms,
-            evidenceCards: approvedEvidence,
-            referenceExcerpts: selectedChunks.map((c) => ({
-              fileName: c.fileName,
-              isPrimary: c.isPrimary,
-              text: c.text,
-            })),
-            userDataNote: section.userDataNote,
-            units: batch,
-          },
-          signal
+            return rewriteSectionUnitsApi(
+              {
+                model,
+                accuracyMode,
+                enableSearchGrounding,
+                rewriteMode,
+                sectionTitle: section.title,
+                sectionKind: section.kind,
+                topic,
+                lockedEntities,
+                bannedTerms,
+                evidenceCards: approvedEvidence,
+                referenceExcerpts: selectedChunks.map((c) => ({
+                  fileName: c.fileName,
+                  isPrimary: c.isPrimary,
+                  text: c.text,
+                })),
+                userDataNote: section.userDataNote,
+                units: batch,
+              },
+              signal
+            );
+          })
         );
 
-        const batchCount = Object.keys(res.replacements).length;
+        const mergedWaveReplacements: Record<string, string> = {};
+        let noticedModel: string | undefined;
+        let noticeMsg: string | undefined;
+        let usedSearchFallback = false;
+
+        for (const res of waveResults) {
+          Object.assign(mergedWaveReplacements, res.replacements);
+          if (res.fallbackNotice && res.modelUsed) {
+            noticedModel = res.modelUsed;
+            noticeMsg = res.fallbackNotice;
+          }
+          if (res.searchFallbackUsed) usedSearchFallback = true;
+        }
+
+        const batchCount = Object.keys(mergedWaveReplacements).length;
         if (batchCount > 0) {
-          // Commit each batch immediately so progress is never lost if a later batch fails or pauses
-          setRewrittenTexts((prev) => ({ ...prev, ...res.replacements }));
+          // Commit each wave immediately so progress is never lost if a later batch fails or pauses
+          setRewrittenTexts((prev) => ({ ...prev, ...mergedWaveReplacements }));
           totalUpdated += batchCount;
         }
-        if (res.fallbackNotice && res.modelUsed) {
-          setModel(res.modelUsed);
-          pushLog('info', 3, res.fallbackNotice, sectionId);
+        if (noticeMsg && noticedModel) {
+          setModel(noticedModel);
+          pushLog('info', 3, noticeMsg, sectionId);
         }
-        if (res.searchFallbackUsed) {
+        if (usedSearchFallback) {
           setSearchNotice(
             'Live Google Search quota is unavailable on this key right now; text was generated without web lookup. Please double-check citations and local statistics.'
           );
         }
-        if (i + batchSize < units.length && pacingDelayMs > 0) {
+        if (i + batchWaveSize < unitBatches.length && pacingDelayMs > 0) {
           await sleepMs(pacingDelayMs, signal);
         }
       }
@@ -825,11 +867,15 @@ export default function App() {
     }
   };
 
-  const handleRunAllSections = async () => {
-    if (!template || isRunningAll) return;
+  const handleRunAllSections = async (overrides?: {
+    manifestOverride?: PreservationManifest | null;
+    evidenceCardsOverride?: EvidenceCard[];
+    externalController?: AbortController;
+  }): Promise<boolean> => {
+    if (!template || isRunningAll) return false;
     setErrorBanner(null);
     setIsRunningAll(true);
-    const ac = new AbortController();
+    const ac = overrides?.externalController ?? new AbortController();
     abortControllerRef.current = ac;
 
     const pending = template.sections.filter((s) => s.status !== 'done' && s.status !== 'skipped');
@@ -842,7 +888,9 @@ export default function App() {
         setProgressText(
           `Writing ${wave.map((w) => w.title).join(' & ')} (${completed}/${pending.length})…`
         );
-        await Promise.all(wave.map((s) => rewriteSingleSectionInternal(s.id, ac.signal)));
+        await Promise.all(
+          wave.map((s) => rewriteSingleSectionInternal(s.id, ac.signal, 'rewrite', overrides))
+        );
         completed += wave.length;
         if (i + concurrency < pending.length && pacingDelayMs > 0 && !ac.signal.aborted) {
           try {
@@ -856,9 +904,56 @@ export default function App() {
       if (!ac.signal.aborted) {
         pushLog('success', 3, 'Finished building all document sections.');
       }
+      return !ac.signal.aborted;
     } finally {
       setIsRunningAll(false);
-      abortControllerRef.current = null;
+      if (abortControllerRef.current === ac && !overrides?.externalController) {
+        abortControllerRef.current = null;
+      }
+    }
+  };
+
+  const handleRunFullPipeline = async () => {
+    if (!template || topic.title.trim().length < 5 || isRunningPipeline || isRunningAll) return;
+    setErrorBanner(null);
+    setIsRunningPipeline(true);
+    const ac = new AbortController();
+    abortControllerRef.current = ac;
+
+    try {
+      let activeManifest = manifest;
+      if (!activeManifest) {
+        setPipelineStatusText('Step 1/3: Scanning locked names & old-topic terms…');
+        activeManifest = await handleGenerateManifest();
+        if (!activeManifest || ac.signal.aborted) return;
+      }
+
+      let activeCards = evidenceCards;
+      if (activeCards.length === 0) {
+        setPipelineStatusText('Step 2/3: Building verified Evidence Sheet…');
+        const builtCards = await handleBuildGrounding();
+        if (ac.signal.aborted) return;
+        if (builtCards) activeCards = builtCards;
+      }
+
+      setPipelineStatusText('Step 3/3: Rewriting document sections…');
+      setActiveTab(3);
+      const completedAll = await handleRunAllSections({
+        manifestOverride: activeManifest,
+        evidenceCardsOverride: activeCards,
+        externalController: ac,
+      });
+
+      if (completedAll && !ac.signal.aborted) {
+        pushLog('success', 4, 'Auto-Run pipeline finished. Opening Review & Export.');
+        setActiveTab(4);
+      }
+    } finally {
+      setIsRunningPipeline(false);
+      setPipelineStatusText('');
+      if (abortControllerRef.current === ac) {
+        abortControllerRef.current = null;
+      }
     }
   };
 
@@ -996,7 +1091,14 @@ export default function App() {
     if (parsed.model) setModel(parsed.model);
     if (parsed.accuracyMode) setAccuracyMode(parsed.accuracyMode);
     setEnableSearchGrounding(Boolean(parsed.enableSearchGrounding ?? true));
-    setConcurrency(parsed.concurrency === 2 ? 2 : 1);
+    if (
+      parsed.concurrency === 1 ||
+      parsed.concurrency === 2 ||
+      parsed.concurrency === 3 ||
+      parsed.concurrency === 4
+    ) {
+      setConcurrency(parsed.concurrency);
+    }
     if (
       parsed.pacingDelayMs === 0 ||
       parsed.pacingDelayMs === 1500 ||
@@ -1198,6 +1300,151 @@ export default function App() {
     if (typeof next === 'string' && next.trim().length > 0) {
       setRewrittenTexts((prev) => ({ ...prev, [unit.id]: next }));
       pushLog('success', 4, `Rewrote unit ${unit.id} with strict ±10% precision rules.`, unit.sectionId);
+    }
+  };
+
+  const handleReplaceAllUngroundedNumbers = () => {
+    if (!template || !precisionSummary || precisionSummary.flaggedUnitIds.length === 0) return;
+    const nextEntries: Record<string, string> = {};
+    let updatedUnits = 0;
+    for (const unitId of precisionSummary.flaggedUnitIds) {
+      const unit = template.units.find((u) => u.id === unitId);
+      const prec = precisionSummary.byUnit[unitId];
+      if (!unit || unit.locked || !prec || prec.ungroundedNumbers.length === 0) continue;
+      let text = typeof rewrittenTexts[unitId] === 'string' ? rewrittenTexts[unitId] : unit.text;
+      const sortedTokens = [...prec.ungroundedNumbers].sort((a, b) => b.length - a.length);
+      let changed = false;
+      for (const tok of sortedTokens) {
+        const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`(?<![A-Za-z0-9.])${escaped}(?![A-Za-z0-9.])`, 'g');
+        const replaced = text.replace(re, '[Verify local figure]');
+        if (replaced !== text) {
+          text = replaced;
+          changed = true;
+        }
+      }
+      if (changed) {
+        nextEntries[unitId] = text;
+        updatedUnits += 1;
+      }
+    }
+    if (updatedUnits > 0) {
+      setRewrittenTexts((prev) => ({ ...prev, ...nextEntries }));
+      pushLog(
+        'success',
+        4,
+        `Replaced unverified figures with [Verify local figure] across ${updatedUnits} flagged unit(s).`
+      );
+    }
+  };
+
+  const handleKeepAllFlaggedOriginal = () => {
+    if (!precisionSummary || precisionSummary.flaggedUnitIds.length === 0) return;
+    const flaggedSet = new Set(precisionSummary.flaggedUnitIds);
+    let restored = 0;
+    setRewrittenTexts((prev) => {
+      const copy = { ...prev };
+      for (const id of flaggedSet) {
+        if (id in copy) {
+          delete copy[id];
+          restored += 1;
+        }
+      }
+      return copy;
+    });
+    if (restored > 0) {
+      pushLog('info', 4, `Restored original template text for ${restored} flagged unit(s).`);
+    }
+  };
+
+  const handleBulkRewriteFlaggedUnits = async () => {
+    if (!template || !precisionSummary || precisionSummary.flaggedUnitIds.length === 0 || isBulkRewritingFlagged) {
+      return;
+    }
+    setErrorBanner(null);
+    setIsBulkRewritingFlagged(true);
+    try {
+      const flaggedSet = new Set(precisionSummary.flaggedUnitIds);
+      const lockedEntities = (manifest?.lockedEntities ?? [])
+        .filter((e) => e.locked && (manifest?.keepExactNamesLocked ?? true))
+        .map((e) => e.value);
+      const bannedTerms = (manifest?.bannedTerms ?? [])
+        .filter((b) => b.active)
+        .map((b) => b.term);
+      const approvedEvidence = evidenceCards.filter((c) => c.included);
+
+      // Group editable flagged units by section so prompts preserve section metadata
+      const bySection = new Map<string, TemplateDocument['units']>();
+      for (const unit of template.units) {
+        if (!flaggedSet.has(unit.id) || unit.locked || !isLexicalUnit(unit.text)) continue;
+        const list = bySection.get(unit.sectionId) ?? [];
+        list.push(unit);
+        bySection.set(unit.sectionId, list);
+      }
+
+      const sectionEntries = Array.from(bySection.entries());
+      let updatedCount = 0;
+      for (const [sectionId, units] of sectionEntries) {
+        const section = template.sections.find((s) => s.id === sectionId);
+        if (!section) continue;
+        const selectedChunks = selectRelevantChunks(
+          allReferenceChunks,
+          `${topic.title} ${section.title} ${units.slice(0, 4).map((u) => u.text).join(' ')}`,
+          5,
+          6500
+        );
+        const batches = buildRewriteBatches(units, 20, 12_000);
+        const waveSize = pacingDelayMs === 0 ? Math.min(concurrency, 2) : 1;
+        for (let i = 0; i < batches.length; i += waveSize) {
+          const wave = batches.slice(i, i + waveSize);
+          const waveResults = await Promise.all(
+            wave.map((rawBatch) =>
+              rewriteSectionUnitsApi({
+                model,
+                accuracyMode,
+                enableSearchGrounding,
+                rewriteMode: 'rewrite',
+                sectionTitle: section.title,
+                sectionKind: section.kind,
+                topic,
+                lockedEntities,
+                bannedTerms,
+                evidenceCards: approvedEvidence,
+                referenceExcerpts: selectedChunks.map((c) => ({
+                  fileName: c.fileName,
+                  isPrimary: c.isPrimary,
+                  text: c.text,
+                })),
+                userDataNote: section.userDataNote,
+                units: rawBatch.map((u) => ({
+                  id: u.id,
+                  kind: u.kind,
+                  wordCount: u.wordCount,
+                  scriptHint: u.scriptHint,
+                  text: u.text,
+                })),
+              })
+            )
+          );
+          const merged: Record<string, string> = {};
+          for (const res of waveResults) {
+            Object.assign(merged, res.replacements);
+          }
+          const count = Object.keys(merged).length;
+          if (count > 0) {
+            setRewrittenTexts((prev) => ({ ...prev, ...merged }));
+            updatedCount += count;
+          }
+        }
+      }
+
+      if (updatedCount > 0) {
+        pushLog('success', 4, `Bulk-rewrote ${updatedCount} flagged unit(s) with strict precision rules.`);
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Bulk rewrite of flagged units failed.');
+    } finally {
+      setIsBulkRewritingFlagged(false);
     }
   };
 
@@ -1460,7 +1707,9 @@ export default function App() {
             }
 
             const unitIdSet = new Set(section.unitIds);
-            const units = tpl.units.filter((u) => unitIdSet.has(u.id) && !u.locked);
+            const units = tpl.units.filter(
+              (u) => unitIdSet.has(u.id) && !u.locked && isLexicalUnit(u.text)
+            );
             if (units.length === 0) {
               tpl.sections[sIdx] = { ...section, status: 'skipped' };
               completedSections += 1;
@@ -1490,12 +1739,12 @@ export default function App() {
               7000
             );
 
-            const batchSize = 8;
-            for (let i = 0; i < units.length; i += batchSize) {
+            const unitBatches = buildRewriteBatches(units, 20, 12_000);
+            for (let bIdx = 0; bIdx < unitBatches.length; bIdx++) {
               if (controller.signal.aborted) {
                 throw new DOMException('Aborted', 'AbortError');
               }
-              const batch = units.slice(i, i + batchSize).map((u) => ({
+              const batch = unitBatches[bIdx].map((u) => ({
                 id: u.id,
                 kind: u.kind,
                 wordCount: u.wordCount,
@@ -1534,7 +1783,7 @@ export default function App() {
                 },
               };
 
-              if (i + batchSize < units.length && jobDelay > 0) {
+              if (bIdx + 1 < unitBatches.length && jobDelay > 0) {
                 await sleepMs(jobDelay, controller.signal);
               }
             }
@@ -1935,6 +2184,10 @@ export default function App() {
             isLoadingTemplate={isLoadingTemplate}
             isLoadingRefs={isLoadingRefs}
             onProceedToManifest={() => setActiveTab(1)}
+            onRunFullPipeline={handleRunFullPipeline}
+            onPausePipeline={handlePauseRunning}
+            isRunningPipeline={isRunningPipeline}
+            pipelineStatusText={pipelineStatusText}
             onDeleteSession={handleNewSession}
             hasActiveDraft={Boolean(template || references.length > 0 || topic.title.trim())}
             errorMessage={errorBanner}
@@ -1947,7 +2200,9 @@ export default function App() {
             manifest={manifest}
             isGenerating={isGeneratingManifest}
             errorMessage={errorBanner}
-            onGenerateManifest={handleGenerateManifest}
+            onGenerateManifest={async () => {
+              await handleGenerateManifest();
+            }}
             onUpdateManifest={setManifest}
             onUpdateAssetAction={handleUpdateAssetAction}
             onUpdateSectionAction={handleUpdateSectionAction}
@@ -1972,7 +2227,9 @@ export default function App() {
             isSearchingMore={isSearchingMore}
             errorMessage={errorBanner}
             searchNotice={searchNotice}
-            onBuildGrounding={handleBuildGrounding}
+            onBuildGrounding={async () => {
+              await handleBuildGrounding();
+            }}
             onSearchMoreSources={handleSearchMoreSources}
             onUpdateEvidenceCards={handleUpdateEvidenceCards}
             onNext={() => setActiveTab(3)}
@@ -1994,7 +2251,9 @@ export default function App() {
             isRunningAll={isRunningAll}
             progressText={progressText}
             logs={logs}
-            onRunAllSections={handleRunAllSections}
+            onRunAllSections={async () => {
+              await handleRunAllSections();
+            }}
             onPauseRunning={handlePauseRunning}
             onRewriteSingleSection={(id) => rewriteSingleSectionInternal(id)}
             onUpdateSectionAction={handleUpdateSectionAction}
@@ -2032,6 +2291,10 @@ export default function App() {
               setActiveTab(3);
             }}
             precisionSummary={precisionSummary}
+            onReplaceAllUngroundedNumbers={handleReplaceAllUngroundedNumbers}
+            onKeepAllFlaggedOriginal={handleKeepAllFlaggedOriginal}
+            onBulkRewriteFlaggedUnits={handleBulkRewriteFlaggedUnits}
+            isBulkRewritingFlagged={isBulkRewritingFlagged}
             onRenumberCitations={handleRenumberCitations}
             selectedSectionId={selectedSectionId}
             focusedUnitId={focusedUnitId}
@@ -2059,7 +2322,9 @@ export default function App() {
             isExportingDocx={isExportingDocx}
             isBuildingRemaining={isRunningAll}
             errorMessage={errorBanner}
-            onBuildRemainingSections={handleRunAllSections}
+            onBuildRemainingSections={async () => {
+              await handleRunAllSections();
+            }}
             onUpdateSectionChartSpec={handleUpdateSectionChartSpec}
             onSaveProject={handleSaveProject}
           />

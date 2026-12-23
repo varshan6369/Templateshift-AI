@@ -258,7 +258,7 @@ export function validateRewritePayload(
   if (!isPlainObject(body)) {
     return { ok: false, error: 'Invalid request body.' };
   }
-  const unitsCheck = validateMaxArray(body.units, 30, 'units');
+  const unitsCheck = validateMaxArray(body.units, 40, 'units');
   if (!unitsCheck.ok) return unitsCheck;
   if (unitsCheck.value.length === 0) {
     return { ok: false, error: 'No text units supplied for section rewriting.' };

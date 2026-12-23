@@ -170,3 +170,41 @@ export function buildSectionsFromUnits(units: TextUnit[]): TemplateSection[] {
 
   return sections;
 }
+
+/** Returns true when a unit contains actual alphabetic/script characters worth rewriting */
+export function isLexicalUnit(text: string): boolean {
+  return /\p{L}/u.test(text);
+}
+
+/**
+ * Packs text units into character- and count-bounded batches so sections finish in
+ * 1-2 requests instead of many tiny roundtrips.
+ */
+export function buildRewriteBatches<T extends { text: string }>(
+  units: T[],
+  maxUnits = 20,
+  maxChars = 12_000
+): T[][] {
+  const batches: T[][] = [];
+  let current: T[] = [];
+  let currentChars = 0;
+
+  for (const unit of units) {
+    const len = unit.text.length;
+    if (
+      current.length > 0 &&
+      (current.length >= maxUnits || currentChars + len > maxChars)
+    ) {
+      batches.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(unit);
+    currentChars += len;
+  }
+
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}

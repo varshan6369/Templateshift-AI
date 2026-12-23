@@ -26,8 +26,8 @@ interface StepRewriteProps {
   activeModel: string;
   hasModelUnavailableError: boolean;
   onSwitchToNextWorkingModel: () => void;
-  concurrency: 1 | 2;
-  onChangeConcurrency: (value: 1 | 2) => void;
+  concurrency: 1 | 2 | 3 | 4;
+  onChangeConcurrency: (value: 1 | 2 | 3 | 4) => void;
   pacingDelayMs: 0 | 1500 | 3000 | 5000;
   onChangePacingDelay: (value: 0 | 1500 | 3000 | 5000) => void;
   isRunningAll: boolean;
@@ -122,7 +122,7 @@ export const StepRewrite: React.FC<StepRewriteProps> = ({
               disabled={isRunningAll}
               className="px-2 py-1.5 bg-white border border-slate-300 rounded-md text-xs font-medium text-slate-800"
             >
-              <option value={0}>0s (Fast)</option>
+              <option value={0}>0s (Fast Default)</option>
               <option value={1500}>1.5s (Balanced)</option>
               <option value={3000}>3s (Free Tier Safe)</option>
               <option value={5000}>5s (Extra Safe)</option>
@@ -134,12 +134,14 @@ export const StepRewrite: React.FC<StepRewriteProps> = ({
             <select
               id="concurrency-select"
               value={concurrency}
-              onChange={(e) => onChangeConcurrency(Number(e.target.value) as 1 | 2)}
+              onChange={(e) => onChangeConcurrency(Number(e.target.value) as 1 | 2 | 3 | 4)}
               disabled={isRunningAll}
               className="px-2 py-1.5 bg-white border border-slate-300 rounded-md text-xs font-medium text-slate-800"
             >
               <option value={1}>1× (Safest)</option>
-              <option value={2}>2× (Faster)</option>
+              <option value={2}>2× (Fast Default)</option>
+              <option value={3}>3× (Faster)</option>
+              <option value={4}>4× (Turbo)</option>
             </select>
           </div>
 

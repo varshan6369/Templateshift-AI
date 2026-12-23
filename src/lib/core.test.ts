@@ -11,7 +11,7 @@ import {
 import { annotateDiffText, computeWordDiff } from './diff';
 import { verifyDocumentPrecision, verifyUnitPrecision } from './precisionVerifier';
 import { auditDocument, chunkReferenceFiles, selectRelevantChunks } from './audit';
-import { buildSectionsFromUnits } from './sectionBuilder';
+import { buildRewriteBatches, buildSectionsFromUnits, isLexicalUnit } from './sectionBuilder';
 import {
   classifyVisualAsset,
   pickClosestAspectRatio,
@@ -40,11 +40,13 @@ import {
   renumberCitationsAcrossChapters,
 } from './citations';
 import {
+  BUILT_IN_UNIVERSITY_MANIFESTS,
   applyUniversityManifestToTemplate,
   buildAnonymizedManifestBlueprint,
   parseManifestPackJson,
   serializeManifestPack,
 } from './manifestLibrary';
+import { inspectDocumentFormatCompliance } from './formatCompliance';
 import { buildSupervisorReviewHtml } from './supervisorReport';
 import {
   classifySimilarityThreshold,
@@ -1413,7 +1415,7 @@ test('serverGuards sliding-window rate limiter and payload validators enforce li
   assert.equal(validateRewritePayload({ units: [] }).ok, false);
   assert.equal(
     validateRewritePayload({
-      units: Array.from({ length: 31 }, (_, i) => ({ id: `u${i}`, text: 't' })),
+      units: Array.from({ length: 41 }, (_, i) => ({ id: `u${i}`, text: 't' })),
     }).ok,
     false
   );
@@ -1715,6 +1717,90 @@ test('buildSectionsFromUnits auto-locks Tamil and Malayalam sections unchanged b
   assert.equal(sections[1].keepOriginalUnchanged, true);
   assert.ok(sections[1].sensitiveReason?.includes('Malayalam'));
 });
+
+test('isLexicalUnit and buildRewriteBatches skip numeric cells and respect unit and character limits', () => {
+  assert.equal(isLexicalUnit('42.8%'), false);
+  assert.equal(isLexicalUnit('2026 — 12'), false);
+  assert.equal(isLexicalUnit('Sample n = 45'), true);
+  assert.equal(isLexicalUnit('கிட்டப்பார்வை'), true);
+
+  const shortUnits = Array.from({ length: 25 }, (_, i) => ({ id: `u${i}`, text: 'Short text unit' }));
+  const packedShort = buildRewriteBatches(shortUnits, 20, 12_000);
+  assert.equal(packedShort.length, 2);
+  assert.equal(packedShort[0].length, 20);
+  assert.equal(packedShort[1].length, 5);
+
+  const longUnits = [
+    { id: 'l1', text: 'a'.repeat(7000) },
+    { id: 'l2', text: 'b'.repeat(7000) },
+  ];
+  const packedLong = buildRewriteBatches(longUnits, 20, 12_000);
+  assert.equal(packedLong.length, 2);
+});
+
+test('inspectDocumentFormatCompliance audits DOCX layout & typography without mutating styles', async () => {
+  const stylesXmlCompliant = `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+    <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+      <w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr>
+      <w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="both"/></w:pPr>
+    </w:style>
+  </w:styles>`;
+  const docXmlCompliant = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter 1: Introduction</w:t></w:r></w:p>
+    <w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr><w:t>Formal thesis body paragraph.</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="2160"/></w:sectPr>
+  </w:body></w:document>`;
+
+  const compliantZip = new JSZip();
+  compliantZip.file('[Content_Types].xml', '<Types/>');
+  compliantZip.file('word/styles.xml', stylesXmlCompliant);
+  compliantZip.file('word/document.xml', docXmlCompliant);
+  const compliantBuf = await compliantZip.generateAsync({ type: 'arraybuffer' });
+  const parsedCompliant = await parseDocxArrayBuffer(compliantBuf, 'anna_compliant.docx');
+
+  assert.equal(parsedCompliant.rawXmlEntries?.['word/styles.xml'], stylesXmlCompliant);
+  const okReport = inspectDocumentFormatCompliance(parsedCompliant, 'anna_univ');
+  assert.equal(okReport.mismatchCount, 0);
+  assert.ok(okReport.passCount >= 6);
+
+  // Lossless export keeps styles.xml byte-for-byte untouched
+  const exportedBlob = await exportLosslessDocxBlob(parsedCompliant, {
+    [parsedCompliant.units[1].id]: 'Updated thesis body paragraph.',
+  });
+  const checkZip = await JSZip.loadAsync(await exportedBlob.arrayBuffer());
+  assert.equal(await checkZip.file('word/styles.xml')!.async('string'), stylesXmlCompliant);
+
+  // Mismatched US Letter / Calibri 11pt / 1.0x single spacing / 1.0" left margin against Anna Univ
+  const docXmlMismatch = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter 1</w:t></w:r></w:p>
+    <w:p><w:pPr><w:jc w:val="left"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Calibri"/><w:sz w:val="22"/></w:rPr><w:t>Body text.</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body></w:document>`;
+  const mismatchZip = new JSZip();
+  mismatchZip.file('word/document.xml', docXmlMismatch);
+  const parsedMismatch = await parseDocxArrayBuffer(
+    await mismatchZip.generateAsync({ type: 'arraybuffer' }),
+    'mismatch.docx'
+  );
+  const badReport = inspectDocumentFormatCompliance(parsedMismatch, 'anna_univ');
+  assert.equal(badReport.mismatchCount, 6);
+  const mismatchedIds = new Set(badReport.checks.filter((c) => c.status === 'mismatch').map((c) => c.id));
+  assert.ok(mismatchedIds.has('page-size'));
+  assert.ok(mismatchedIds.has('margins'));
+  assert.ok(mismatchedIds.has('font-family'));
+  assert.ok(mismatchedIds.has('font-size'));
+  assert.ok(mismatchedIds.has('line-spacing'));
+  assert.ok(mismatchedIds.has('alignment'));
+});
+
+test('BUILT_IN_UNIVERSITY_MANIFESTS includes Anna Univ, SRM/VIT, and Medical INC/MGR presets', () => {
+  const ids = new Set(BUILT_IN_UNIVERSITY_MANIFESTS.map((m) => m.id));
+  assert.ok(ids.has('builtin-anna-univ'));
+  assert.ok(ids.has('builtin-srm-vit'));
+  assert.ok(ids.has('builtin-medical-mgr-inc'));
+});
+
+
 
 
 

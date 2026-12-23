@@ -31,6 +31,10 @@ interface StepInputsProps {
   isLoadingTemplate: boolean;
   isLoadingRefs: boolean;
   onProceedToManifest: () => void;
+  onRunFullPipeline?: () => Promise<void>;
+  onPausePipeline?: () => void;
+  isRunningPipeline?: boolean;
+  pipelineStatusText?: string;
   onDeleteSession?: () => void;
   hasActiveDraft?: boolean;
   errorMessage: string | null;
@@ -56,6 +60,10 @@ export const StepInputs: React.FC<StepInputsProps> = ({
   isLoadingTemplate,
   isLoadingRefs,
   onProceedToManifest,
+  onRunFullPipeline,
+  onPausePipeline,
+  isRunningPipeline = false,
+  pipelineStatusText = '',
   onDeleteSession,
   hasActiveDraft = false,
   errorMessage,
@@ -545,24 +553,54 @@ export const StepInputs: React.FC<StepInputsProps> = ({
           {/* Action Footer */}
           <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="text-xs text-slate-500 flex items-center gap-1.5">
-              {canProceed ? (
+              {isRunningPipeline ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-700 shrink-0" />
+                  <span className="text-indigo-900 font-medium">
+                    {pipelineStatusText || 'Running full pipeline…'}
+                  </span>
+                </>
+              ) : canProceed ? (
                 <>
                   <Check className="w-3.5 h-3.5 text-emerald-700" />
-                  <span>Ready for Step 1</span>
+                  <span>Ready to adapt</span>
                 </>
               ) : (
                 <span>Add a topic title and template file to begin.</span>
               )}
             </div>
-            <button
-              type="button"
-              onClick={onProceedToManifest}
-              disabled={!canProceed}
-              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-indigo-700 rounded-lg hover:bg-indigo-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed whitespace-nowrap ts-transition"
-            >
-              <span>Start: 1. Lock Format &amp; Cut Visuals</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={onProceedToManifest}
+                disabled={!canProceed || isRunningPipeline}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap ts-transition"
+              >
+                <span>Step-by-Step: 1. Lock Format</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+              {onRunFullPipeline && (
+                isRunningPipeline && onPausePipeline ? (
+                  <button
+                    type="button"
+                    onClick={onPausePipeline}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-amber-600 rounded-lg hover:bg-amber-700 whitespace-nowrap ts-transition"
+                  >
+                    <span>Pause Pipeline</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onRunFullPipeline}
+                    disabled={!canProceed || isRunningPipeline}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-indigo-700 rounded-lg hover:bg-indigo-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed whitespace-nowrap ts-transition"
+                  >
+                    <span>Auto-Run All Steps (1 → 4)</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                )
+              )}
+            </div>
           </div>
         </section>
       </div>

@@ -57,9 +57,9 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   next(err);
 });
 
-const geminiModelCheckLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 20 });
-const geminiWriteLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 45 });
-const citationLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
+const geminiModelCheckLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
+const geminiWriteLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 120 });
+const citationLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 45 });
 
 const pruneTimer = setInterval(() => {
   const now = Date.now();
@@ -248,8 +248,9 @@ async function runSingleClientWithModelFailover(
       delete baseBody.tools;
     }
 
+    const bodyWithStore = { store: false, ...baseBody };
     try {
-      const interaction = await ai.interactions.create(baseBody);
+      const interaction = await ai.interactions.create(bodyWithStore);
       if (modelFallbackUsed) {
         const idx = FAILOVER_WRITING_MODELS.indexOf(candidateModel as (typeof FAILOVER_WRITING_MODELS)[number]);
         if (idx >= 0) rotationCursor = idx;
@@ -274,7 +275,7 @@ async function runSingleClientWithModelFailover(
       // If search tools were attached and this isn't obviously a model-wide outage/daily limit, retry same model without tools first
       if (hasSearchTool && !searchCoolingDown && isQuotaOrBillingError(err) && !isExplicitModelQuotaError(err)) {
         searchQuotaCooldownUntil = Date.now() + 10 * 60_000;
-        const withoutSearch = { ...baseBody };
+        const withoutSearch = { ...bodyWithStore };
         delete withoutSearch.tools;
         try {
           const interaction = await ai.interactions.create(withoutSearch);
@@ -1033,7 +1034,16 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
       .filter(Boolean)
       .join('\n');
 
-    const tools = enableSearchGrounding && !isPrimaryResults ? [{ type: 'google_search' as const }] : undefined;
+    // Live google_search belongs in Step 2 (Evidence discovery), not routine paragraph rewriting,
+    // where web tool roundtrips add 3-10s latency per batch and risk unapproved figures.
+    const tools =
+      enableSearchGrounding &&
+      !isPrimaryResults &&
+      approvedEvidence.length === 0 &&
+      refText === 'None supplied.' &&
+      accuracyMode === 'high_precision'
+        ? [{ type: 'google_search' as const }]
+        : undefined;
 
     const systemInstruction = buildScholarlySystemInstruction(
       'You are a careful university academic editor adapting an existing template document to a new topic. Keep every locked entity verbatim, keep multilingual scripts in their original language, and stay consistent with the approved Evidence Sheet.',

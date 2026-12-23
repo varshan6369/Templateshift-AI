@@ -16,6 +16,7 @@ import {
   Printer,
   RefreshCw,
   RotateCcw,
+  Ruler,
   Save,
   ShieldAlert,
   Sparkles,
@@ -54,6 +55,11 @@ import {
   buildRisExport,
 } from '../lib/citations';
 import { buildSupervisorReviewHtml } from '../lib/supervisorReport';
+import {
+  inspectDocumentFormatCompliance,
+  UNIVERSITY_FORMAT_PRESETS,
+  type UniversityFormatPresetId,
+} from '../lib/formatCompliance';
 import { ExternalSimilarityCard } from './ExternalSimilarityCard';
 
 type ReviewViewMode = 'side-by-side' | 'diff' | 'a4-preview';
@@ -77,6 +83,10 @@ interface StepReviewExportProps {
   onRewriteSingleUnit?: (unitId: string) => Promise<void>;
   onUseRealDataForSection?: (sectionId: string) => void;
   precisionSummary?: DocumentPrecisionSummary | null;
+  onReplaceAllUngroundedNumbers?: () => void;
+  onKeepAllFlaggedOriginal?: () => void;
+  onBulkRewriteFlaggedUnits?: () => Promise<void>;
+  isBulkRewritingFlagged?: boolean;
   onRenumberCitations?: () => { style: string; unitsUpdated: number; citationsRenumbered: number } | null;
   selectedSectionId: string | null;
   focusedUnitId: string | null;
@@ -115,6 +125,10 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
   onRewriteSingleUnit,
   onUseRealDataForSection,
   precisionSummary = null,
+  onReplaceAllUngroundedNumbers,
+  onKeepAllFlaggedOriginal,
+  onBulkRewriteFlaggedUnits,
+  isBulkRewritingFlagged = false,
   onRenumberCitations,
   selectedSectionId,
   focusedUnitId,
@@ -141,6 +155,14 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
   const [similarityOpen, setSimilarityOpen] = useState(false);
   const [excludeQuotesAndRefs, setExcludeQuotesAndRefs] = useState(true);
   const [citationOpen, setCitationOpen] = useState(false);
+  const [formatOpen, setFormatOpen] = useState(false);
+  const [formatPresetId, setFormatPresetId] = useState<UniversityFormatPresetId>(() => {
+    const style = (topic.citationStyle || '').toLowerCase();
+    if (style.includes('vancouver')) return 'medical_inc_mgr';
+    if (style.includes('apa')) return 'apa_7';
+    if (style.includes('ieee')) return 'anna_univ';
+    return 'anna_univ';
+  });
   const [exportChecklistOpen, setExportChecklistOpen] = useState(false);
   const [paraphrasingUnitId, setParaphrasingUnitId] = useState<string | null>(null);
   const [paraphraseError, setParaphraseError] = useState<string | null>(null);
@@ -177,6 +199,11 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
     if (!template) return null;
     return auditCitationConsistency(template, rewrittenTexts, evidenceCards);
   }, [template, rewrittenTexts, evidenceCards]);
+
+  const formatReport = useMemo(() => {
+    if (!template) return null;
+    return inspectDocumentFormatCompliance(template, formatPresetId);
+  }, [template, formatPresetId]);
 
   const activeSection = useMemo(() => {
     if (!template || template.sections.length === 0) return null;
@@ -1402,6 +1429,186 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
           </section>
         )}
 
+        {/* University Format Compliance (Read-Only Audit) */}
+        {formatReport && (
+          <section
+            id="format-compliance-panel"
+            className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+          >
+            <div className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <Ruler
+                  className={`w-4 h-4 shrink-0 ${
+                    formatReport.mismatchCount > 0 ? 'text-amber-600' : 'text-emerald-600'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-900">
+                    <span>University Format Audit (Read-Only)</span>
+                    <span
+                      className={`font-mono text-[11px] font-medium tabular-nums ${
+                        formatReport.mismatchCount > 0 ? 'text-amber-800' : 'text-emerald-700'
+                      }`}
+                    >
+                      {formatReport.passCount} passed
+                      {formatReport.mismatchCount > 0
+                        ? ` · ${formatReport.mismatchCount} mismatch${formatReport.mismatchCount === 1 ? '' : 'es'}`
+                        : ' · Compliant'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Reports paper size, margins, font, spacing, and alignment mismatches only — your original template styles remain untouched.
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <label htmlFor="format-preset-select" className="sr-only">
+                  University format preset
+                </label>
+                <select
+                  id="format-preset-select"
+                  value={formatPresetId}
+                  onChange={(e) => setFormatPresetId(e.target.value as UniversityFormatPresetId)}
+                  className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs font-medium text-slate-800"
+                >
+                  {UNIVERSITY_FORMAT_PRESETS.map((preset) => (
+                    <option key={preset.id} value={preset.id}>
+                      {preset.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setFormatOpen((p) => !p)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-indigo-700 hover:text-indigo-900 whitespace-nowrap"
+                >
+                  <span>{formatOpen ? 'Hide' : 'Inspect'}</span>
+                  {formatOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {formatOpen && (
+              <div className="border-t border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+                <div className="overflow-x-auto bg-white border border-slate-200 rounded-lg">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
+                        <th className="py-2 px-3">Layout Check</th>
+                        <th className="py-2 px-3">Detected in Template</th>
+                        <th className="py-2 px-3">Guideline Expected</th>
+                        <th className="py-2 px-3">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {formatReport.checks.map((chk) => (
+                        <tr key={chk.id}>
+                          <td className="py-2 px-3 font-medium text-slate-900">
+                            <div>{chk.label}</div>
+                            <div className="text-[11px] font-normal text-slate-500">{chk.note}</div>
+                          </td>
+                          <td className="py-2 px-3 font-mono text-[11px] text-slate-700 tabular-nums">
+                            {chk.detected}
+                          </td>
+                          <td className="py-2 px-3 font-mono text-[11px] text-slate-600 tabular-nums">
+                            {chk.expected}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap font-medium">
+                            {chk.status === 'pass' ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-700">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>Pass</span>
+                              </span>
+                            ) : chk.status === 'mismatch' ? (
+                              <span className="inline-flex items-center gap-1 text-amber-800">
+                                <AlertTriangle className="w-3.5 h-3.5" />
+                                <span>Mismatch</span>
+                              </span>
+                            ) : (
+                              <span className="text-slate-500">Inherited</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Bulk Precision Remediation Bar */}
+        {precisionSummary && precisionSummary.flaggedCount > 0 && (
+          <section className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs text-amber-950">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+              <div className="space-y-0.5">
+                <div className="font-semibold text-amber-900">
+                  {precisionSummary.flaggedCount} paragraph{precisionSummary.flaggedCount === 1 ? '' : 's'} flagged by Precision Check
+                </div>
+                <div className="text-[11px] text-amber-900/90 tabular-nums">
+                  {precisionSummary.flagCountsByKind.ungrounded_number > 0
+                    ? `${precisionSummary.flagCountsByKind.ungrounded_number} unverified figures · `
+                    : ''}
+                  {precisionSummary.flagCountsByKind.unverified_citation > 0
+                    ? `${precisionSummary.flagCountsByKind.unverified_citation} unverified citations · `
+                    : ''}
+                  {precisionSummary.flagCountsByKind.length_drift > 0
+                    ? `${precisionSummary.flagCountsByKind.length_drift} length drift · `
+                    : ''}
+                  {precisionSummary.flagCountsByKind.placeholder > 0
+                    ? `${precisionSummary.flagCountsByKind.placeholder} placeholders`
+                    : 'Review or fix flagged items in bulk below.'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {precisionSummary.flagCountsByKind.ungrounded_number > 0 && onReplaceAllUngroundedNumbers && (
+                <button
+                  type="button"
+                  onClick={onReplaceAllUngroundedNumbers}
+                  disabled={isBulkRewritingFlagged}
+                  className="px-3 py-1.5 text-xs font-medium text-amber-950 bg-white border border-amber-300 rounded-lg hover:bg-amber-100/60 disabled:opacity-60 whitespace-nowrap"
+                >
+                  Replace Unverified Figures
+                </button>
+              )}
+              {onKeepAllFlaggedOriginal && (
+                <button
+                  type="button"
+                  onClick={onKeepAllFlaggedOriginal}
+                  disabled={isBulkRewritingFlagged}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
+                >
+                  Keep All Flagged Original
+                </button>
+              )}
+              {onBulkRewriteFlaggedUnits && (
+                <button
+                  type="button"
+                  onClick={onBulkRewriteFlaggedUnits}
+                  disabled={isBulkRewritingFlagged}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-indigo-700 rounded-lg hover:bg-indigo-800 disabled:opacity-60 whitespace-nowrap"
+                >
+                  {isBulkRewritingFlagged ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isBulkRewritingFlagged ? 'Rewriting Flagged…' : 'Rewrite All Flagged'}</span>
+                </button>
+              )}
+            </div>
+          </section>
+        )}
+
         {/* View Mode Switcher + Triage Filter + Quick Section Rewrite Actions */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -2054,6 +2261,15 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                     ok: (audit?.leakages.length ?? 0) === 0,
                     label: 'Old-topic terminology purged',
                     detail: `${audit?.leakages.length ?? 0} remaining`,
+                    onJump:
+                      audit && audit.leakages.length > 0
+                        ? () => {
+                            const first = audit.leakages[0];
+                            setExportChecklistOpen(false);
+                            setViewMode('side-by-side');
+                            onJumpToUnit(first.sectionId, first.unitId);
+                          }
+                        : undefined,
                   },
                   {
                     ok: (audit?.unlockedSensitiveSections.length ?? 0) === 0,
@@ -2113,6 +2329,30 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                           }
                         : undefined,
                   },
+                  ...(formatReport
+                    ? [
+                        {
+                          ok: formatReport.mismatchCount === 0,
+                          label: `University format (${formatReport.presetName})`,
+                          detail:
+                            formatReport.mismatchCount === 0
+                              ? `${formatReport.passCount} passed · audit only`
+                              : `${formatReport.mismatchCount} mismatch${formatReport.mismatchCount === 1 ? '' : 'es'} · audit only`,
+                          onJump:
+                            formatReport.mismatchCount > 0
+                              ? () => {
+                                  setExportChecklistOpen(false);
+                                  setFormatOpen(true);
+                                  setTimeout(() => {
+                                    document
+                                      .getElementById('format-compliance-panel')
+                                      ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                  }, 80);
+                                }
+                              : undefined,
+                        },
+                      ]
+                    : []),
                   {
                     ok: (audit?.studentActionItemsCount ?? 0) === 0,
                     label: 'Placeholders requiring author data',
