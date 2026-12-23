@@ -375,6 +375,26 @@ export interface LogEntry {
   sectionId?: string;
 }
 
+export type SimilarityReportProvider = 'turnitin' | 'copyleaks';
+
+export interface ExternalSimilarityReport {
+  provider: SimilarityReportProvider;
+  overallSimilarityPercent: number;
+  internetPercent?: number;
+  publicationsPercent?: number;
+  studentPapersPercent?: number;
+  reportId?: string;
+  reportDate?: string;
+  wordCount?: number;
+  sourceFileName?: string;
+  excludedQuotes?: boolean;
+  excludedBibliography?: boolean;
+  excludedSmallMatches?: boolean;
+  topSourceNote?: string;
+  notes?: string;
+  updatedAt: string;
+}
+
 export interface SessionProject {
   version: number;
   savedAt: string;
@@ -391,6 +411,7 @@ export interface SessionProject {
   rewrittenTexts: Record<string, string>;
   includeBibliography?: boolean;
   includeAiDisclosure?: boolean;
+  externalSimilarityReport?: ExternalSimilarityReport | null;
   activeStep: WorkflowStep;
   logs: LogEntry[];
 }

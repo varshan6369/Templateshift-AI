@@ -44,6 +44,8 @@ let searchQuotaCooldownUntil = 0;
 
 // Caches rate-limited / overloaded / unavailable models so requests fail over immediately
 const modelCooldownUntil = new Map<string, number>();
+// Caches exhausted or invalid API keys by slot index (never stores or logs raw keys)
+const keyCooldownUntil = new Map<number, number>();
 
 function getErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err || '');
@@ -52,6 +54,13 @@ function getErrorMessage(err: unknown): string {
 function isQuotaOrBillingError(err: unknown): boolean {
   const msg = getErrorMessage(err);
   return /429|402|RESOURCE_EXHAUSTED|quota|rate.?limit|billing|free.?tier/i.test(msg);
+}
+
+function isKeyAuthOrQuotaError(err: unknown): boolean {
+  const msg = getErrorMessage(err);
+  return /401|403|API_KEY_INVALID|API key not valid|PERMISSION_DENIED|429|402|RESOURCE_EXHAUSTED|quota|rate.?limit|billing/i.test(
+    msg
+  );
 }
 
 function isFailoverEligibleError(err: unknown): boolean {
@@ -85,6 +94,24 @@ function isModelCoolingDown(modelId: string): boolean {
   return true;
 }
 
+function markKeyCooldown(keyIdx: number, err: unknown) {
+  const msg = getErrorMessage(err);
+  const isInvalidOrDaily = /401|403|API_KEY_INVALID|API key not valid|PERMISSION_DENIED|per day|daily/i.test(
+    msg
+  );
+  keyCooldownUntil.set(keyIdx, Date.now() + (isInvalidOrDaily ? 6 * 60 * 60_000 : 10 * 60_000));
+}
+
+function isKeyCoolingDown(keyIdx: number): boolean {
+  const until = keyCooldownUntil.get(keyIdx);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    keyCooldownUntil.delete(keyIdx);
+    return false;
+  }
+  return true;
+}
+
 function getCandidateModels(requestedModel: string, allowModelFailover: boolean): string[] {
   if (!allowModelFailover) return [requestedModel];
   const rotatedPool = [
@@ -98,7 +125,7 @@ function getCandidateModels(requestedModel: string, allowModelFailover: boolean)
   return healthy.length > 0 ? healthy : unique.slice(0, 2);
 }
 
-async function runInteractionWithFailover(
+async function runSingleClientWithModelFailover(
   ai: GoogleGenAI,
   requestBody: any,
   opts?: { allowModelFailover?: boolean }
@@ -156,6 +183,11 @@ async function runInteractionWithFailover(
     } catch (err) {
       lastError = err;
 
+      // Immediately rotate to next configured API key if this key itself was rejected
+      if (/401|403|API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(getErrorMessage(err))) {
+        throw err;
+      }
+
       // If search tools were attached and this isn't obviously a model-wide outage/daily limit, retry same model without tools first
       if (hasSearchTool && !searchCoolingDown && isQuotaOrBillingError(err) && !isExplicitModelQuotaError(err)) {
         searchQuotaCooldownUntil = Date.now() + 10 * 60_000;
@@ -194,6 +226,48 @@ async function runInteractionWithFailover(
   throw lastError ?? new Error('All configured Gemini models are temporarily unavailable.');
 }
 
+async function runInteractionWithFailover(
+  aiInput: GoogleGenAI | GoogleGenAI[],
+  requestBody: any,
+  opts?: { allowModelFailover?: boolean }
+): Promise<{
+  interaction: any;
+  modelUsed: string;
+  modelFallbackUsed: boolean;
+  searchFallbackUsed: boolean;
+  fallbackNotice?: string;
+}> {
+  const clients = Array.isArray(aiInput) ? aiInput : [aiInput];
+  const indexed = clients.map((client, index) => ({ client, index }));
+  const healthy = indexed.filter(({ index }) => !isKeyCoolingDown(index));
+  const ordered = healthy.length > 0 ? [...healthy, ...indexed.filter(({ index }) => isKeyCoolingDown(index))] : indexed;
+
+  let lastError: unknown;
+  for (const { client, index } of ordered) {
+    try {
+      const result = await runSingleClientWithModelFailover(client, requestBody, opts);
+      if (index > 0) {
+        const keyNote = `Switched automatically to fallback API key #${index + 1}.`;
+        result.fallbackNotice = result.fallbackNotice ? `${result.fallbackNotice} ${keyNote}` : keyNote;
+      }
+      return result;
+    } catch (err) {
+      lastError = err;
+      if (clients.length > 1 && isKeyAuthOrQuotaError(err)) {
+        markKeyCooldown(index, err);
+        continue;
+      }
+      if (clients.length > 1 && isFailoverEligibleError(err)) {
+        markKeyCooldown(index, err);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError ?? new Error('All configured Gemini API keys failed or exceeded quota.');
+}
+
 function getSafeModel(raw: unknown): string {
   if (typeof raw !== 'string') return DEFAULT_MODEL;
   const trimmed = raw.trim();
@@ -214,25 +288,45 @@ function getThinkingConfig(model: string, accuracyMode: unknown): { thinking_lev
   return { thinking_level: high ? 'medium' : 'low' };
 }
 
-function getConfiguredApiKey(): string | null {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
+function getConfiguredApiKeys(): string[] {
+  const rawCandidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GEMINI_API_KEY_FALLBACK,
+    process.env.GEMINI_API_KEY_2,
+    ...(process.env.GEMINI_API_KEYS ? process.env.GEMINI_API_KEYS.split(/[,\s]+/) : []),
+  ];
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const raw of rawCandidates) {
+    const cleaned = (raw || '').trim().replace(/^['"]|['"]$/g, '');
+    if (
+      !cleaned ||
+      cleaned === 'MY_GEMINI_API_KEY' ||
+      cleaned === 'MY_FALLBACK_GEMINI_API_KEY' ||
+      seen.has(cleaned)
+    ) {
+      continue;
+    }
+    seen.add(cleaned);
+    keys.push(cleaned);
   }
-  return apiKey;
+  return keys;
 }
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = getConfiguredApiKey();
-  if (!apiKey) {
+function getGeminiClients(): GoogleGenAI[] {
+  const keys = getConfiguredApiKeys();
+  if (keys.length === 0) {
     throw new Error(
-      'Gemini API key is not configured. Set GEMINI_API_KEY in AI Studio Settings > Secrets, or in a local .env file.'
+      'Gemini API key is not configured. Set GEMINI_API_KEY (and optional GEMINI_API_KEY_FALLBACK) in AI Studio Settings > Secrets, or in a local .env file.'
     );
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  return keys.map(
+    (apiKey) =>
+      new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      })
+  );
 }
 
 function extractUrlCitations(interaction: any): Array<{ title: string; url: string }> {
@@ -314,9 +408,11 @@ function sendApiError(res: Response, err: unknown) {
 // Lightweight health check (no secrets exposed)
 app.get('/api/health', (_req: Request, res: Response) => {
   const healthyModels = FAILOVER_WRITING_MODELS.filter((id) => !isModelCoolingDown(id));
+  const keys = getConfiguredApiKeys();
   res.json({
     ok: true,
-    configured: Boolean(getConfiguredApiKey()),
+    configured: keys.length > 0,
+    keyCount: keys.length,
     healthyModelCount: healthyModels.length,
   });
 });
@@ -325,7 +421,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
 app.post('/api/gemini/models', async (req: Request, res: Response) => {
   try {
     const model = getSafeModel(req.body?.model);
-    const ai = getGeminiClient();
+    const clients = getGeminiClients();
 
     const byId = new Map<string, { id: string; displayName: string; tier: 'free' | 'paid' | 'unknown'; isImageModel: boolean }>();
     for (const c of CURATED_WRITING_MODELS) {
@@ -337,30 +433,33 @@ app.post('/api/gemini/models', async (req: Request, res: Response) => {
       });
     }
 
-    // Attempt live model discovery from the API
-    try {
-      const pager = await ai.models.list();
-      for await (const m of pager as any) {
-        const rawName: string = String(m?.name || m?.id || '');
-        const id = rawName.replace(/^models\//, '');
-        if (!id || DEPRECATED_MODEL_RE.test(id)) continue;
-        if (!/gemini/i.test(id)) continue;
-        if (/embedding|tts|transcribe|live|audio|omni|lyria|decision|genie|image|nano-banana|imagen/i.test(id)) continue;
-        if (!byId.has(id)) {
-          byId.set(id, {
-            id,
-            displayName: m?.displayName || id,
-            tier: /neon|carbon|argon/i.test(id) ? 'paid' : 'unknown',
-            isImageModel: false,
-          });
+    // Attempt live model discovery from the API across configured keys
+    for (const ai of clients) {
+      try {
+        const pager = await ai.models.list();
+        for await (const m of pager as any) {
+          const rawName: string = String(m?.name || m?.id || '');
+          const id = rawName.replace(/^models\//, '');
+          if (!id || DEPRECATED_MODEL_RE.test(id)) continue;
+          if (!/gemini/i.test(id)) continue;
+          if (/embedding|tts|transcribe|live|audio|omni|lyria|decision|genie|image|nano-banana|imagen/i.test(id)) continue;
+          if (!byId.has(id)) {
+            byId.set(id, {
+              id,
+              displayName: m?.displayName || id,
+              tier: /neon|carbon|argon/i.test(id) ? 'paid' : 'unknown',
+              isImageModel: false,
+            });
+          }
         }
+        break;
+      } catch {
+        // Try next key or fall back smoothly to curated defaults
       }
-    } catch {
-      // Fall back smoothly to curated verified defaults if list() isn't supported
     }
 
-    // Verify the active writing model works (fail over automatically if rate-limited)
-    const { modelUsed, modelFallbackUsed, fallbackNotice } = await runInteractionWithFailover(ai, {
+    // Verify the active writing model works (fail over across models and keys automatically)
+    const { modelUsed, modelFallbackUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
       model,
       input: 'Reply READY',
       generation_config: { thinking_level: /flash-lite/i.test(model) ? 'minimal' : 'low' },
@@ -384,8 +483,8 @@ app.post('/api/gemini/models', async (req: Request, res: Response) => {
 app.post('/api/gemini/test', async (req: Request, res: Response) => {
   try {
     const model = getSafeModel(req.body?.model);
-    const ai = getGeminiClient();
-    const { modelUsed, modelFallbackUsed, fallbackNotice } = await runInteractionWithFailover(ai, {
+    const clients = getGeminiClients();
+    const { modelUsed, modelFallbackUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
       model,
       input: 'Reply READY',
       generation_config: { thinking_level: /flash-lite/i.test(model) ? 'minimal' : 'low' },
@@ -423,7 +522,7 @@ app.post('/api/gemini/manifest', async (req: Request, res: Response) => {
       return;
     }
 
-    const ai = getGeminiClient();
+    const clients = getGeminiClients();
     const prompt = [
       `Analyze this academic template "${String(fileName || 'template')}" that must be adapted to the NEW topic: "${String(newTopicTitle || '')}".`,
       `Return strictly valid JSON with:`,
@@ -439,7 +538,7 @@ app.post('/api/gemini/manifest', async (req: Request, res: Response) => {
       `Document text sample: ${JSON.stringify(sampleUnits)}`,
     ].join('\n');
 
-    const { interaction, modelUsed, fallbackNotice } = await runInteractionWithFailover(ai, {
+    const { interaction, modelUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
       model,
       input: prompt,
       generation_config: getThinkingConfig(model, accuracyMode),
@@ -568,7 +667,7 @@ app.post('/api/gemini/grounding-summary', async (req: Request, res: Response) =>
       excludeTitles,
     } = req.body ?? {};
 
-    const ai = getGeminiClient();
+    const clients = getGeminiClients();
     const hasRefs = Array.isArray(references) && references.length > 0;
     const refBlocks = hasRefs
       ? references
@@ -601,7 +700,7 @@ app.post('/api/gemini/grounding-summary', async (req: Request, res: Response) =>
     const useSearch = Boolean(enableSearchGrounding);
     const tools = useSearch ? [{ type: 'google_search' as const }] : undefined;
 
-    const { interaction, modelUsed, searchFallbackUsed, fallbackNotice } = await runInteractionWithFailover(ai, {
+    const { interaction, modelUsed, searchFallbackUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
       model,
       input: prompt,
       tools,
@@ -767,7 +866,7 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
       return;
     }
 
-    const ai = getGeminiClient();
+    const clients = getGeminiClients();
     const isPrimaryResults = sectionKind === 'results_primary_data';
 
     const modeDirective =
@@ -838,7 +937,7 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
       topic
     );
 
-    const { interaction, modelUsed, searchFallbackUsed, fallbackNotice } = await runInteractionWithFailover(ai, {
+    const { interaction, modelUsed, searchFallbackUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
       model,
       input: prompt,
       tools,
@@ -902,7 +1001,7 @@ app.post('/api/gemini/fix-leakage', async (req: Request, res: Response) => {
       return;
     }
 
-    const ai = getGeminiClient();
+    const clients = getGeminiClients();
     const prompt = [
       `Clean remaining old-topic terms for the NEW topic: "${String(topic?.title || '')}".`,
       `Locked entities (keep verbatim): ${JSON.stringify(lockedEntities || [])}`,
@@ -917,7 +1016,7 @@ app.post('/api/gemini/fix-leakage', async (req: Request, res: Response) => {
       topic
     );
 
-    const { interaction, modelUsed, fallbackNotice } = await runInteractionWithFailover(ai, {
+    const { interaction, modelUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
       model,
       input: prompt,
       generation_config: getThinkingConfig(model, accuracyMode),
@@ -985,7 +1084,7 @@ app.post('/api/gemini/paraphrase-unit', async (req: Request, res: Response) => {
       ? matchedPhrases.filter((p): p is string => typeof p === 'string').slice(0, 8)
       : [];
 
-    const ai = getGeminiClient();
+    const clients = getGeminiClients();
     const prompt = [
       `Paraphrase the following academic passage originally so it expresses the same scholarly meaning without reusing phrasing from the overlapping source spans.`,
       `Keep approximate word count (~${Number(wordCount) || currentText.trim().split(/\s+/).length} words).`,
@@ -1005,7 +1104,7 @@ app.post('/api/gemini/paraphrase-unit', async (req: Request, res: Response) => {
       topic
     );
 
-    const { interaction, modelUsed, fallbackNotice } = await runInteractionWithFailover(ai, {
+    const { interaction, modelUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
       model,
       input: prompt,
       generation_config: getThinkingConfig(model, accuracyMode),

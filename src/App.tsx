@@ -2,6 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TopBar, type NavTab } from './components/TopBar';
 import { ConnectAIDrawer } from './components/ConnectAIDrawer';
 import { ProjectsDrawer } from './components/ProjectsDrawer';
+import { ManifestLibraryDrawer } from './components/ManifestLibraryDrawer';
+import {
+  BatchQueueDrawer,
+  MAX_BATCH_QUEUE_SIZE,
+  type BatchThesisJob,
+} from './components/BatchQueueDrawer';
 import { StepInputs } from './components/StepInputs';
 import { StepManifest } from './components/StepManifest';
 import { StepGrounding } from './components/StepGrounding';
@@ -13,7 +19,20 @@ import {
   parseDocxTemplateFile,
 } from './lib/docxEngine';
 import { buildAiDisclosureAppendix } from './lib/docSafety';
-import { buildFormattedBibliography } from './lib/citations';
+import {
+  buildFormattedBibliography,
+  renumberCitationsAcrossChapters,
+} from './lib/citations';
+import {
+  applyUniversityManifestToTemplate,
+  buildAnonymizedManifestBlueprint,
+  deleteUniversityManifest,
+  listUniversityManifests,
+  parseManifestPackJson,
+  saveUniversityManifest,
+  serializeManifestPack,
+  type UniversityManifestBlueprint,
+} from './lib/manifestLibrary';
 import {
   deleteProjectFromLibrary,
   duplicateProjectInLibrary,
@@ -44,6 +63,7 @@ import type {
   AccuracyMode,
   AvailableModelInfo,
   EvidenceCard,
+  ExternalSimilarityReport,
   GroundingContext,
   LogEntry,
   PreservationManifest,
@@ -132,6 +152,7 @@ interface StoredTabDraft {
   rewrittenTexts: Record<string, string>;
   includeBibliography?: boolean;
   includeAiDisclosure?: boolean;
+  externalSimilarityReport?: ExternalSimilarityReport | null;
   logs: LogEntry[];
   slimTemplateOnly?: boolean;
 }
@@ -233,6 +254,8 @@ export default function App() {
   const [includeAiDisclosure, setIncludeAiDisclosure] = useState<boolean>(
     () => restored?.includeAiDisclosure ?? true
   );
+  const [externalSimilarityReport, setExternalSimilarityReport] =
+    useState<ExternalSimilarityReport | null>(() => restored?.externalSimilarityReport ?? null);
   const [logs, setLogs] = useState<LogEntry[]>(() => (Array.isArray(restored?.logs) ? restored!.logs : []));
 
   const [projectsOpen, setProjectsOpen] = useState(false);
@@ -240,8 +263,18 @@ export default function App() {
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [isLibraryBusy, setIsLibraryBusy] = useState(false);
 
+  const [manifestLibraryOpen, setManifestLibraryOpen] = useState(false);
+  const [universityManifests, setUniversityManifests] = useState<UniversityManifestBlueprint[]>([]);
+
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchJobs, setBatchJobs] = useState<BatchThesisJob[]>([]);
+  const [isRunningBatch, setIsRunningBatch] = useState(false);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const batchAbortRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
     void listSavedProjects().then(setSavedProjects);
+    void listUniversityManifests().then(setUniversityManifests);
   }, []);
 
   const [isLoadingTemplate, setIsLoadingTemplate] = useState(false);
@@ -286,6 +319,7 @@ export default function App() {
           rewrittenTexts,
           includeBibliography,
           includeAiDisclosure,
+          externalSimilarityReport,
           logs: logs.slice(0, 60),
         };
         try {
@@ -326,6 +360,7 @@ export default function App() {
     rewrittenTexts,
     includeBibliography,
     includeAiDisclosure,
+    externalSimilarityReport,
     logs,
   ]);
 
@@ -342,6 +377,7 @@ export default function App() {
     setManifest(null);
     setGrounding(null);
     setRewrittenTexts({});
+    setExternalSimilarityReport(null);
     setLogs([]);
     setSelectedSectionId(null);
     setFocusedUnitId(null);
@@ -938,6 +974,7 @@ export default function App() {
     rewrittenTexts,
     includeBibliography,
     includeAiDisclosure,
+    externalSimilarityReport,
     activeStep: activeTab === 'inputs' ? 1 : activeTab,
     logs,
   });
@@ -976,6 +1013,7 @@ export default function App() {
     if (typeof parsed.includeAiDisclosure === 'boolean') {
       setIncludeAiDisclosure(parsed.includeAiDisclosure);
     }
+    setExternalSimilarityReport(parsed.externalSimilarityReport ?? null);
     setLogs(Array.isArray(parsed.logs) ? parsed.logs : []);
     const rawStep = Number(parsed.activeStep || 1);
     const mappedStep: WorkflowStep = rawStep >= 4 ? 4 : (Math.max(1, Math.min(4, rawStep)) as WorkflowStep);
@@ -1090,6 +1128,496 @@ export default function App() {
       setRewrittenTexts((prev) => ({ ...prev, [unit.id]: res.text }));
       pushLog('success', 4, `Paraphrased flagged unit ${unit.id} to reduce source overlap.`, unit.sectionId);
     }
+  };
+
+  // --- University Manifest Library handlers ---
+  const handleApplyUniversityManifest = (blueprint: UniversityManifestBlueprint) => {
+    if (!template) return;
+    const { updatedTemplate, lockedSectionsCount } = applyUniversityManifestToTemplate(
+      template,
+      blueprint
+    );
+    setTemplate(updatedTemplate);
+    setTopic((prev) => ({
+      ...prev,
+      citationStyle: blueprint.citationStyle,
+      writingStyle: blueprint.writingStyle,
+    }));
+    setSessionNotice(
+      `Applied "${blueprint.name}" (${lockedSectionsCount} section(s) locked, ${blueprint.citationStyle} style).`
+    );
+    pushLog(
+      'success',
+      1,
+      `Applied university manifest "${blueprint.name}" (${lockedSectionsCount} locked section(s), ${blueprint.citationStyle} style).`
+    );
+  };
+
+  const handlePublishCurrentManifest = async (meta: {
+    name: string;
+    university: string;
+    department: string;
+    degree: string;
+    contributorNote?: string;
+  }) => {
+    if (!template) {
+      throw new Error('Upload a template first before creating a manifest blueprint.');
+    }
+    const blueprint = buildAnonymizedManifestBlueprint(meta, template, manifest, topic);
+    await saveUniversityManifest(blueprint);
+    setUniversityManifests(await listUniversityManifests());
+    pushLog('success', 1, `Saved anonymized manifest blueprint "${blueprint.name}".`);
+  };
+
+  const handleDeleteManifest = async (id: string) => {
+    await deleteUniversityManifest(id);
+    setUniversityManifests(await listUniversityManifests());
+  };
+
+  const handleExportManifestPack = () => {
+    const customOnly = universityManifests.filter((m) => !m.isBuiltIn);
+    const toExport = customOnly.length > 0 ? customOnly : universityManifests;
+    const json = serializeManifestPack(toExport);
+    const blob = new Blob([json], { type: 'application/json' });
+    triggerBlobDownload(blob, 'templateshift_university_manifests.json');
+    pushLog('info', 1, `Exported ${toExport.length} university manifest blueprint(s).`);
+  };
+
+  const handleImportManifestPack = async (file: File) => {
+    const raw = await file.text();
+    const parsed = parseManifestPackJson(raw);
+    for (const bp of parsed) {
+      await saveUniversityManifest(bp);
+    }
+    setUniversityManifests(await listUniversityManifests());
+    pushLog('success', 1, `Imported ${parsed.length} university manifest blueprint(s).`);
+  };
+
+  // --- Cross-chapter Citation Renumbering ---
+  const handleRenumberCitations = () => {
+    if (!template || evidenceCards.length === 0) return null;
+    const result = renumberCitationsAcrossChapters(
+      template,
+      rewrittenTexts,
+      evidenceCards,
+      topic.citationStyle
+    );
+    setRewrittenTexts(result.updatedRewrittenTexts);
+    setGrounding((prev) =>
+      prev
+        ? {
+            ...prev,
+            evidenceCards: result.reorderedEvidenceCards,
+          }
+        : prev
+    );
+    if (result.unitsUpdated > 0 || result.citationsRenumbered > 0) {
+      pushLog(
+        'success',
+        4,
+        `Renumbered ${result.citationsRenumbered} citation(s) across ${result.unitsUpdated} unit(s) into ${result.style} order.`
+      );
+    } else {
+      pushLog('info', 4, `Citations checked for ${result.style} order; bibliography synced.`);
+    }
+    return {
+      style: result.style,
+      unitsUpdated: result.unitsUpdated,
+      citationsRenumbered: result.citationsRenumbered,
+    };
+  };
+
+  // --- Batch Thesis Queue handlers (up to 10 theses) ---
+  const handleEnqueueCurrent = () => {
+    if (!template) return;
+    setBatchError(null);
+    setBatchJobs((prev) => {
+      if (prev.length >= MAX_BATCH_QUEUE_SIZE) {
+        setBatchError(`Queue is full (${MAX_BATCH_QUEUE_SIZE} thesis limit).`);
+        return prev;
+      }
+      const snapshot = buildSessionPayload();
+      const totalSections = snapshot.template?.sections.length ?? 0;
+      const completedSections =
+        snapshot.template?.sections.filter((s) => s.status === 'done' || s.status === 'skipped')
+          .length ?? 0;
+      const title =
+        snapshot.topic.title.trim() ||
+        snapshot.template?.fileName.replace(/\.[^.]+$/, '') ||
+        `Thesis ${prev.length + 1}`;
+      const job: BatchThesisJob = {
+        id: `batch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        jobTitle: title,
+        project: snapshot,
+        status: 'queued',
+        completedSections,
+        totalSections,
+        progressText: 'Ready in queue',
+      };
+      return [...prev, job];
+    });
+  };
+
+  const handleImportBatchFiles = async (files: FileList | File[]) => {
+    setBatchError(null);
+    const list = Array.from(files);
+    const newJobs: BatchThesisJob[] = [];
+    for (const file of list) {
+      if (batchJobs.length + newJobs.length >= MAX_BATCH_QUEUE_SIZE) {
+        setBatchError(`Only ${MAX_BATCH_QUEUE_SIZE} theses can be queued at once.`);
+        break;
+      }
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text) as SessionProject;
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          (parsed.version !== 1 && parsed.version !== 2 && parsed.version !== 3) ||
+          !parsed.template
+        ) {
+          throw new Error(`"${file.name}" is not a valid TemplateShift session with a template.`);
+        }
+        const totalSections = parsed.template.sections.length;
+        const completedSections = parsed.template.sections.filter(
+          (s) => s.status === 'done' || s.status === 'skipped'
+        ).length;
+        newJobs.push({
+          id: `batch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          jobTitle:
+            parsed.topic?.title?.trim() ||
+            file.name.replace(/\.json$/i, '') ||
+            parsed.template.fileName,
+          project: parsed,
+          status: completedSections === totalSections && totalSections > 0 ? 'done' : 'queued',
+          completedSections,
+          totalSections,
+          progressText: 'Imported from .json',
+        });
+      } catch (err) {
+        setBatchError(err instanceof Error ? err.message : `Could not import "${file.name}".`);
+      }
+    }
+    if (newJobs.length > 0) {
+      setBatchJobs((prev) => [...prev, ...newJobs].slice(0, MAX_BATCH_QUEUE_SIZE));
+    }
+  };
+
+  const handleStartBatch = async () => {
+    if (isRunningBatch) return;
+    setBatchError(null);
+    const pendingJobs = batchJobs.filter(
+      (j) => j.status === 'queued' || j.status === 'paused' || j.status === 'error'
+    );
+    if (pendingJobs.length === 0) return;
+
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
+    setIsRunningBatch(true);
+
+    try {
+      for (const jobSnapshot of pendingJobs) {
+        if (controller.signal.aborted) break;
+
+        let workingProject: SessionProject = JSON.parse(
+          JSON.stringify(jobSnapshot.project)
+        ) as SessionProject;
+        const tpl = workingProject.template;
+        if (!tpl) {
+          setBatchJobs((prev) =>
+            prev.map((j) =>
+              j.id === jobSnapshot.id
+                ? { ...j, status: 'error', errorMessage: 'Missing template document.' }
+                : j
+            )
+          );
+          continue;
+        }
+
+        const totalSections = tpl.sections.length;
+        let completedSections = tpl.sections.filter(
+          (s) => s.status === 'done' || s.status === 'skipped'
+        ).length;
+
+        setBatchJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobSnapshot.id
+              ? {
+                  ...j,
+                  status: 'running',
+                  completedSections,
+                  totalSections,
+                  progressText: 'Starting…',
+                  errorMessage: undefined,
+                }
+              : j
+          )
+        );
+
+        const lockedEntities = (workingProject.manifest?.lockedEntities ?? [])
+          .filter((e) => e.locked && (workingProject.manifest?.keepExactNamesLocked ?? true))
+          .map((e) => e.value);
+        const bannedTerms = (workingProject.manifest?.bannedTerms ?? [])
+          .filter((b) => b.active)
+          .map((b) => b.term);
+        const approvedEvidence = (workingProject.grounding?.evidenceCards ?? []).filter(
+          (c) => c.included
+        );
+        const allChunks = chunkReferenceFiles(workingProject.references ?? []);
+        const jobModel = model;
+        const jobAccuracy = accuracyMode;
+        const jobSearch = enableSearchGrounding;
+        const jobDelay = pacingDelayMs;
+
+        try {
+          for (let sIdx = 0; sIdx < tpl.sections.length; sIdx++) {
+            if (controller.signal.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            const section = tpl.sections[sIdx];
+            if (section.status === 'done' || section.status === 'skipped') {
+              continue;
+            }
+            const isFrozen = Boolean(
+              section.keepOriginalUnchanged ||
+                (section.sensitive && section.sensitiveAction === 'keep_original')
+            );
+            if (isFrozen) {
+              tpl.sections[sIdx] = { ...section, status: 'skipped' };
+              completedSections += 1;
+              continue;
+            }
+
+            const unitIdSet = new Set(section.unitIds);
+            const units = tpl.units.filter((u) => unitIdSet.has(u.id) && !u.locked);
+            if (units.length === 0) {
+              tpl.sections[sIdx] = { ...section, status: 'skipped' };
+              completedSections += 1;
+              continue;
+            }
+
+            setBatchJobs((prev) =>
+              prev.map((j) =>
+                j.id === jobSnapshot.id
+                  ? {
+                      ...j,
+                      completedSections,
+                      totalSections,
+                      progressText: `Adapting: ${section.title}`,
+                    }
+                  : j
+              )
+            );
+
+            const selectedChunks = selectRelevantChunks(
+              allChunks,
+              `${workingProject.topic.title} ${section.title} ${units
+                .slice(0, 4)
+                .map((u) => u.text)
+                .join(' ')}`,
+              5,
+              7000
+            );
+
+            const batchSize = 8;
+            for (let i = 0; i < units.length; i += batchSize) {
+              if (controller.signal.aborted) {
+                throw new DOMException('Aborted', 'AbortError');
+              }
+              const batch = units.slice(i, i + batchSize).map((u) => ({
+                id: u.id,
+                kind: u.kind,
+                wordCount: u.wordCount,
+                scriptHint: u.scriptHint,
+                text: u.text,
+              }));
+
+              const res = await rewriteSectionUnitsApi(
+                {
+                  model: jobModel,
+                  accuracyMode: jobAccuracy,
+                  enableSearchGrounding: jobSearch,
+                  rewriteMode: 'rewrite',
+                  sectionTitle: section.title,
+                  sectionKind: section.kind,
+                  topic: workingProject.topic,
+                  lockedEntities,
+                  bannedTerms,
+                  evidenceCards: approvedEvidence,
+                  referenceExcerpts: selectedChunks.map((c) => ({
+                    fileName: c.fileName,
+                    isPrimary: c.isPrimary,
+                    text: c.text,
+                  })),
+                  userDataNote: section.userDataNote,
+                  units: batch,
+                },
+                controller.signal
+              );
+
+              workingProject = {
+                ...workingProject,
+                rewrittenTexts: {
+                  ...workingProject.rewrittenTexts,
+                  ...res.replacements,
+                },
+              };
+
+              if (i + batchSize < units.length && jobDelay > 0) {
+                await sleepMs(jobDelay, controller.signal);
+              }
+            }
+
+            tpl.sections[sIdx] = { ...section, status: 'done', lastError: undefined };
+            completedSections += 1;
+
+            setBatchJobs((prev) =>
+              prev.map((j) =>
+                j.id === jobSnapshot.id
+                  ? {
+                      ...j,
+                      project: workingProject,
+                      completedSections,
+                      totalSections,
+                      progressText: `Done: ${section.title}`,
+                    }
+                  : j
+              )
+            );
+          }
+
+          workingProject = {
+            ...workingProject,
+            savedAt: new Date().toISOString(),
+          };
+          const finishedAt = new Date().toISOString();
+          setBatchJobs((prev) =>
+            prev.map((j) =>
+              j.id === jobSnapshot.id
+                ? {
+                    ...j,
+                    project: workingProject,
+                    status: 'done',
+                    completedSections: totalSections,
+                    totalSections,
+                    progressText: 'Completed & saved locally',
+                    finishedAt,
+                  }
+                : j
+            )
+          );
+
+          try {
+            await saveProjectToLibrary(`${jobSnapshot.jobTitle} (Batch)`, workingProject);
+            setSavedProjects(await listSavedProjects());
+          } catch {
+            // Keep completed job in queue even if IndexedDB quota is tight
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            setBatchJobs((prev) =>
+              prev.map((j) =>
+                j.id === jobSnapshot.id
+                  ? {
+                      ...j,
+                      project: workingProject,
+                      status: 'paused',
+                      completedSections,
+                      totalSections,
+                      progressText: 'Paused',
+                    }
+                  : j
+              )
+            );
+            break;
+          }
+          const msg = err instanceof Error ? err.message : 'Batch adaptation failed.';
+          setBatchJobs((prev) =>
+            prev.map((j) =>
+              j.id === jobSnapshot.id
+                ? {
+                    ...j,
+                    project: workingProject,
+                    status: 'error',
+                    completedSections,
+                    totalSections,
+                    progressText: 'Stopped on error',
+                    errorMessage: msg,
+                  }
+                : j
+            )
+          );
+        }
+      }
+    } finally {
+      setIsRunningBatch(false);
+      batchAbortRef.current = null;
+    }
+  };
+
+  const handleStopBatch = () => {
+    batchAbortRef.current?.abort();
+  };
+
+  const handleRemoveBatchJob = (id: string) => {
+    setBatchJobs((prev) => prev.filter((j) => j.id !== id));
+  };
+
+  const handleClearCompletedBatch = () => {
+    setBatchJobs((prev) => prev.filter((j) => j.status !== 'done'));
+  };
+
+  const handleDownloadJobDocx = async (job: BatchThesisJob) => {
+    const p = job.project;
+    if (!p.template) return;
+    setBatchError(null);
+    try {
+      const cards = p.grounding?.evidenceCards ?? [];
+      const bibliography =
+        (p.includeBibliography ?? true)
+          ? buildFormattedBibliography(cards, p.topic.citationStyle)
+          : null;
+      const aiDisclosure =
+        (p.includeAiDisclosure ?? true)
+          ? buildAiDisclosureAppendix(
+              p.template,
+              p.manifest,
+              cards,
+              p.topic,
+              p.rewrittenTexts
+            )
+          : null;
+      const canPatchLosslessly =
+        p.template.format === 'docx' &&
+        Boolean(p.template.originalDocxBase64) &&
+        Boolean(p.template.rawXmlEntries);
+      const blob = canPatchLosslessly
+        ? await exportLosslessDocxBlob(p.template, p.rewrittenTexts, {
+            replaceHeaderFooter: true,
+            bibliography,
+            aiDisclosure,
+          })
+        : await exportRebuiltDocxFromPdfBlob(
+            p.template,
+            p.rewrittenTexts,
+            p.topic.title || p.template.fileName,
+            { bibliography, aiDisclosure }
+          );
+      const safeBase = sanitizeCsvOrFilename(
+        job.jobTitle.slice(0, 60) || p.template.fileName.replace(/\.[^.]+$/, '')
+      );
+      triggerBlobDownload(blob, `${safeBase}_BatchShift.docx`);
+    } catch (err) {
+      setBatchError(err instanceof Error ? err.message : 'Batch DOCX export failed.');
+    }
+  };
+
+  const handleLoadJobIntoEditor = (job: BatchThesisJob) => {
+    applySessionPayload(job.project);
+    setActiveProjectId(null);
+    setBatchOpen(false);
+    setActiveTab(4);
+    setSessionNotice(`Opened batch job "${job.jobTitle}" in Review & Export.`);
   };
 
   const handleUpdateAssetAction = (
@@ -1234,6 +1762,35 @@ export default function App() {
         }}
       />
 
+      <ManifestLibraryDrawer
+        open={manifestLibraryOpen}
+        onClose={() => setManifestLibraryOpen(false)}
+        manifests={universityManifests}
+        hasTemplate={Boolean(template)}
+        onApplyManifest={handleApplyUniversityManifest}
+        onPublishCurrentManifest={handlePublishCurrentManifest}
+        onDeleteManifest={handleDeleteManifest}
+        onExportPack={handleExportManifestPack}
+        onImportPackFile={handleImportManifestPack}
+      />
+
+      <BatchQueueDrawer
+        open={batchOpen}
+        onClose={() => setBatchOpen(false)}
+        jobs={batchJobs}
+        isRunningBatch={isRunningBatch}
+        hasActiveTemplate={Boolean(template)}
+        onEnqueueCurrent={handleEnqueueCurrent}
+        onImportSessionFiles={handleImportBatchFiles}
+        onStartBatch={handleStartBatch}
+        onStopBatch={handleStopBatch}
+        onRemoveJob={handleRemoveBatchJob}
+        onClearCompleted={handleClearCompletedBatch}
+        onDownloadJobDocx={handleDownloadJobDocx}
+        onLoadJobIntoEditor={handleLoadJobIntoEditor}
+        errorMessage={batchError}
+      />
+
       <ConnectAIDrawer
         open={connectAIOpen}
         onClose={() => setConnectAIOpen(false)}
@@ -1306,6 +1863,7 @@ export default function App() {
             onUpdateSectionAction={handleUpdateSectionAction}
             onToggleSectionKeepOriginal={handleToggleSectionKeepOriginal}
             onLockAllSensitiveSections={handleLockAllSensitiveSections}
+            onOpenManifestLibrary={() => setManifestLibraryOpen(true)}
             onTogglePdfPageKeepOriginal={handleTogglePdfPageKeepOriginal}
             onAddSnippedAsset={handleAddSnippedAsset}
             onRemoveAsset={handleRemoveAsset}
@@ -1354,6 +1912,8 @@ export default function App() {
             onUpdateSectionDataNote={(sectionId, note) =>
               updateSectionStatus(sectionId, { userDataNote: note })
             }
+            onOpenBatchQueue={() => setBatchOpen(true)}
+            batchQueueCount={batchJobs.length}
             onNext={() => setActiveTab(4)}
           />
         )}
@@ -1371,8 +1931,11 @@ export default function App() {
             onToggleBibliography={setIncludeBibliography}
             includeAiDisclosure={includeAiDisclosure}
             onToggleAiDisclosure={setIncludeAiDisclosure}
+            externalSimilarityReport={externalSimilarityReport}
+            onChangeExternalSimilarityReport={setExternalSimilarityReport}
             onLockAllSensitiveSections={handleLockAllSensitiveSections}
             onParaphraseUnit={handleParaphraseUnit}
+            onRenumberCitations={handleRenumberCitations}
             selectedSectionId={selectedSectionId}
             focusedUnitId={focusedUnitId}
             isFixingLeakage={isFixingLeakage}

@@ -36,7 +36,20 @@ import {
   buildBibtexExport,
   buildFormattedBibliography,
   buildRisExport,
+  renumberCitationsAcrossChapters,
 } from './citations';
+import {
+  applyUniversityManifestToTemplate,
+  buildAnonymizedManifestBlueprint,
+  parseManifestPackJson,
+  serializeManifestPack,
+} from './manifestLibrary';
+import { buildSupervisorReviewHtml } from './supervisorReport';
+import {
+  classifySimilarityThreshold,
+  parseExternalSimilarityReportText,
+} from './externalSimilarity';
+import { createSampleTestPackZipBlob } from './sampleTemplate';
 import type { EvidenceCard, PreservationManifest, ReferenceFile, TemplateDocument } from '../types/workspace';
 
 test('escapeXmlText and unescapeXmlText round-trip XML special chars', () => {
@@ -884,4 +897,343 @@ test('citations builder formats bibliography, exports BibTeX/RIS, appends DOCX X
   assert.equal(sync.uncitedCards.length, 1);
   assert.equal(sync.uncitedCards[0].cardId, 'c2');
 });
+
+test('renumberCitationsAcrossChapters handles Vancouver/IEEE sequential compaction and APA alphabetical sync', () => {
+  const cards: EvidenceCard[] = [
+    {
+      id: 'c-z',
+      keyFact: 'Fact Z',
+      authorYear: 'Zhou, 2024',
+      journalOrSource: 'J1',
+      citationText: 'Zhou (2024).',
+      sourceType: 'pubmed',
+      verificationStatus: 'pubmed_verified',
+      included: true,
+      verified: true,
+    },
+    {
+      id: 'c-a',
+      keyFact: 'Fact A',
+      authorYear: 'Adams, 2021',
+      journalOrSource: 'J2',
+      citationText: 'Adams (2021).',
+      sourceType: 'crossref',
+      verificationStatus: 'crossref_verified',
+      included: true,
+      verified: true,
+    },
+    {
+      id: 'c-m',
+      keyFact: 'Fact M',
+      authorYear: 'Meyer, 2023',
+      journalOrSource: 'J3',
+      citationText: 'Meyer (2023).',
+      sourceType: 'crossref',
+      verificationStatus: 'crossref_verified',
+      included: true,
+      verified: true,
+    },
+  ];
+
+  const tpl: TemplateDocument = {
+    id: 't-renum',
+    fileName: 'chapters.docx',
+    format: 'docx',
+    fileSizeBytes: 100,
+    pageCount: 2,
+    units: [
+      {
+        id: 'u1',
+        sourceFile: 'word/document.xml',
+        pageNumber: 1,
+        sectionId: 's1',
+        kind: 'paragraph',
+        text: 'Old 1',
+        wordCount: 2,
+        locked: false,
+      },
+      {
+        id: 'u2',
+        sourceFile: 'word/document.xml',
+        pageNumber: 2,
+        sectionId: 's2',
+        kind: 'paragraph',
+        text: 'Old 2',
+        wordCount: 2,
+        locked: false,
+      },
+    ],
+    sections: [
+      { id: 's1', title: 'Chapter 1', kind: 'chapter', pageStart: 1, pageEnd: 1, unitIds: ['u1'], wordCount: 2, status: 'done' },
+      { id: 's2', title: 'Chapter 2', kind: 'chapter', pageStart: 2, pageEnd: 2, unitIds: ['u2'], wordCount: 2, status: 'done' },
+    ],
+    tables: [],
+    assets: [],
+    quickDetectedNames: [],
+    headerPreview: [],
+    footerPreview: [],
+    uploadedAt: new Date().toISOString(),
+  };
+
+  // Vancouver: Meyer appears first -> [1], Zhou -> [2], Adams -> [3]; consecutive [1, 2, 3] compacts to [1–3]
+  const van = renumberCitationsAcrossChapters(
+    tpl,
+    {
+      u1: 'First study [3] and second (Zhou, 2024).',
+      u2: 'Combined evidence [2, 3] plus [1] and full [1, 2, 3].',
+    },
+    cards,
+    'Vancouver'
+  );
+  assert.equal(van.style, 'Vancouver');
+  assert.equal(van.updatedRewrittenTexts.u1, 'First study [1] and second [2].');
+  assert.equal(van.updatedRewrittenTexts.u2, 'Combined evidence [1, 3] plus [2] and full [1–3].');
+  assert.deepEqual(
+    van.reorderedEvidenceCards.map((c) => c.id),
+    ['c-m', 'c-z', 'c-a']
+  );
+
+  // APA: converts [1] to author-year, sorts multi-citation groups alphabetically, and sorts cards A-Z
+  const apa = renumberCitationsAcrossChapters(
+    tpl,
+    {
+      u1: 'Bracket cite [1] and mixed (Zhou, 2024; Adams, 2021).',
+      u2: 'Pair [1, 2].',
+    },
+    cards,
+    'APA'
+  );
+  assert.equal(apa.style, 'APA');
+  assert.equal(apa.updatedRewrittenTexts.u1, 'Bracket cite (Zhou, 2024) and mixed (Adams, 2021; Zhou, 2024).');
+  assert.equal(apa.updatedRewrittenTexts.u2, 'Pair (Adams, 2021; Zhou, 2024).');
+  assert.deepEqual(
+    apa.reorderedEvidenceCards.map((c) => c.id),
+    ['c-a', 'c-m', 'c-z']
+  );
+});
+
+test('manifestLibrary strips personal names, applies lock rules, and validates imported JSON packs', () => {
+  const tpl: TemplateDocument = {
+    id: 't-ml',
+    fileName: 'med_thesis.docx',
+    format: 'docx',
+    fileSizeBytes: 200,
+    pageCount: 2,
+    units: [
+      { id: 'u-eth', sourceFile: 'word/document.xml', pageNumber: 1, sectionId: 's-eth', kind: 'paragraph', text: 'IEC text', wordCount: 2, locked: false },
+      { id: 'u-lit', sourceFile: 'word/document.xml', pageNumber: 2, sectionId: 's-lit', kind: 'paragraph', text: 'Lit review', wordCount: 2, locked: false },
+    ],
+    sections: [
+      { id: 's-eth', title: 'Ethics Committee Approval', kind: 'general', pageStart: 1, pageEnd: 1, unitIds: ['u-eth'], wordCount: 2, sensitive: true, sensitiveAction: 'keep_original', keepOriginalUnchanged: true, status: 'skipped' },
+      { id: 's-lit', title: 'Literature Review', kind: 'chapter', pageStart: 2, pageEnd: 2, unitIds: ['u-lit'], wordCount: 2, status: 'pending' },
+    ],
+    tables: [],
+    assets: [
+      {
+        id: 'a-seal',
+        path: 'word/media/crest.png',
+        name: 'crest.png',
+        mimeType: 'image/png',
+        sizeBytes: 120,
+        dataUrl: 'data:image/png;base64,AA==',
+        pageNumber: 1,
+        kind: 'emblem_or_logo',
+        category: 'LOGO_SEAL',
+        action: 'keep_original',
+        locked: false,
+      },
+    ],
+    quickDetectedNames: [],
+    headerPreview: [],
+    footerPreview: [],
+    uploadedAt: new Date().toISOString(),
+  };
+
+  const manifest: PreservationManifest = {
+    generatedAt: new Date().toISOString(),
+    sourceModel: 'test',
+    oldTopicSummary: 'Old topic',
+    keepExactNamesLocked: true,
+    lockedEntities: [
+      { id: 'e1', value: 'State Medical University', category: 'university', locked: true },
+      { id: 'e2', value: 'Dr. Secret Author', category: 'person_author', locked: true },
+      { id: 'e3', value: 'Prof. Secret Guide', category: 'person_guide', locked: true },
+    ],
+    bannedTerms: [{ id: 'b1', term: 'old keyword', category: 'keyword', active: true }],
+    placeholdersNeeded: [],
+  };
+
+  const bp = buildAnonymizedManifestBlueprint(
+    { name: 'SMU MD Blueprint', university: 'State Medical University', department: 'Medicine', degree: 'MD' },
+    tpl,
+    manifest,
+    { title: 'Cardiac Rehabilitation', notes: '', citationStyle: 'Vancouver', writingStyle: 'scholarly_natural' }
+  );
+
+  const serialized = serializeManifestPack([bp]);
+  assert.ok(!serialized.includes('Dr. Secret Author'));
+  assert.ok(!serialized.includes('Prof. Secret Guide'));
+  assert.ok(!bp.lockedEntityCategories.includes('person_author'));
+  assert.ok(!bp.lockedEntityCategories.includes('person_guide'));
+
+  const reparsed = parseManifestPackJson(serialized);
+  assert.equal(reparsed.length, 1);
+  assert.equal(reparsed[0].citationStyle, 'Vancouver');
+
+  // Apply to a fresh unlocked template with matching title and seal
+  const unlockedTpl: TemplateDocument = {
+    ...tpl,
+    sections: tpl.sections.map((s) => ({ ...s, keepOriginalUnchanged: false, sensitive: false, sensitiveAction: undefined, status: 'pending' })),
+    assets: tpl.assets.map((a) => ({ ...a, locked: false, action: 'keep_original' })),
+  };
+  const { updatedTemplate, lockedSectionsCount } = applyUniversityManifestToTemplate(unlockedTpl, reparsed[0]);
+  assert.equal(lockedSectionsCount, 1);
+  assert.equal(updatedTemplate.sections[0].keepOriginalUnchanged, true);
+  assert.equal(updatedTemplate.sections[1].keepOriginalUnchanged, false);
+  assert.equal(updatedTemplate.units[0].locked, true);
+  assert.equal(updatedTemplate.assets[0].locked, true);
+
+  assert.throws(() => parseManifestPackJson('{"manifests":[]}'), /No valid university manifests/i);
+});
+
+test('buildSupervisorReviewHtml escapes untrusted HTML, omits scripts, and includes diffs and sign-off', () => {
+  const tpl: TemplateDocument = {
+    id: 't-sup',
+    fileName: '<img src=x onerror=alert(1)>.docx',
+    format: 'docx',
+    fileSizeBytes: 100,
+    pageCount: 1,
+    units: [
+      { id: 'u1', sourceFile: 'word/document.xml', pageNumber: 1, sectionId: 's1', kind: 'paragraph', text: 'Original baseline wording.', wordCount: 3, locked: false },
+    ],
+    sections: [
+      { id: 's1', title: 'Introduction <script>evil()</script>', kind: 'chapter', pageStart: 1, pageEnd: 1, unitIds: ['u1'], wordCount: 3, status: 'done' },
+    ],
+    tables: [],
+    assets: [],
+    quickDetectedNames: [],
+    headerPreview: [],
+    footerPreview: [],
+    uploadedAt: new Date().toISOString(),
+  };
+
+  const html = buildSupervisorReviewHtml({
+    template: tpl,
+    topic: { title: 'Study <b>Title</b> <script>x</script>', notes: '', citationStyle: 'APA' },
+    manifest: null,
+    evidenceCards: [],
+    rewrittenTexts: { u1: 'Adapted <script>alert(2)</script> wording.' },
+    audit: null,
+    similarity: null,
+    citationSync: null,
+    bibliography: null,
+    includeAiDisclosure: true,
+  });
+
+  assert.ok(!/<script[\s>]/i.test(html));
+  assert.ok(html.includes('&lt;script&gt;'));
+  assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;.docx'));
+  assert.ok(html.includes('<del>'));
+  assert.ok(html.includes('<ins>'));
+  assert.ok(html.includes('Supervisor Sign-Off'));
+});
+
+test('parseExternalSimilarityReportText parses Turnitin and Copyleaks summaries and supervisor HTML escapes them', () => {
+  const turnitinText = `
+    Turnitin Originality Report
+    Submission ID: trn:oid:::1:293847
+    Submission Date: 2026-12-18
+    Word Count: 12,450
+    Similarity Index 11%
+    Internet Sources 7%
+    Publications 5%
+    Student Papers 2%
+    Exclude quotes: On
+    Exclude bibliography: On
+    Exclude matches: 5 words
+  `;
+  const trn = parseExternalSimilarityReportText(turnitinText, 'thesis_turnitin.pdf');
+  assert.ok(trn);
+  assert.equal(trn.provider, 'turnitin');
+  assert.equal(trn.overallSimilarityPercent, 11);
+  assert.equal(trn.internetPercent, 7);
+  assert.equal(trn.publicationsPercent, 5);
+  assert.equal(trn.studentPapersPercent, 2);
+  assert.equal(trn.reportId, 'trn:oid:::1:293847');
+  assert.equal(trn.reportDate, '2026-12-18');
+  assert.equal(trn.wordCount, 12450);
+  assert.equal(trn.excludedQuotes, true);
+  assert.equal(trn.excludedBibliography, true);
+  assert.equal(trn.excludedSmallMatches, true);
+  assert.equal(classifySimilarityThreshold(trn.overallSimilarityPercent), 'low');
+
+  const copyleaksText = `
+    Copyleaks Similarity Report
+    Scan ID: cl-998811
+    Identical: 4.5%
+    Minor Changes: 3.0%
+    Related Meaning: 8.5%
+  `;
+  const cl = parseExternalSimilarityReportText(copyleaksText, 'report.pdf');
+  assert.ok(cl);
+  assert.equal(cl.provider, 'copyleaks');
+  assert.equal(cl.overallSimilarityPercent, 16);
+  assert.equal(cl.reportId, 'cl-998811');
+  assert.equal(classifySimilarityThreshold(cl.overallSimilarityPercent), 'moderate');
+  assert.equal(classifySimilarityThreshold(28), 'high');
+
+  assert.equal(parseExternalSimilarityReportText('No percentage here at all', 'blank.txt'), null);
+
+  const html = buildSupervisorReviewHtml({
+    template: {
+      id: 't-ext',
+      fileName: 'draft.docx',
+      format: 'docx',
+      fileSizeBytes: 100,
+      pageCount: 1,
+      units: [],
+      sections: [],
+      tables: [],
+      assets: [],
+      quickDetectedNames: [],
+      headerPreview: [],
+      footerPreview: [],
+      uploadedAt: new Date().toISOString(),
+    },
+    topic: { title: 'Test Study', notes: '', citationStyle: 'APA' },
+    manifest: null,
+    evidenceCards: [],
+    rewrittenTexts: {},
+    audit: null,
+    similarity: null,
+    externalSimilarityReport: {
+      ...cl,
+      topSourceNote: '<script>alert(9)</script>Journal A',
+    },
+    citationSync: null,
+    bibliography: null,
+    includeAiDisclosure: false,
+  });
+  assert.ok(html.includes('External Report (Copyleaks)'));
+  assert.ok(html.includes('16.0%'));
+  assert.ok(html.includes('&lt;script&gt;alert(9)&lt;/script&gt;Journal A'));
+});
+
+test('createSampleTestPackZipBlob generates a zip with DOCX template, research paper, and sample similarity reports', async () => {
+  const blob = await createSampleTestPackZipBlob();
+  const buf = await blob.arrayBuffer();
+  const zip = await JSZip.loadAsync(buf);
+  assert.ok(zip.file('1_Old_Thesis_Template.docx'));
+  assert.ok(zip.file('2_Research_Paper_Ergonomics.txt'));
+  assert.ok(zip.file('3_Turnitin_Sample_Report.txt'));
+  assert.ok(zip.file('4_Copyleaks_Sample_Report.txt'));
+  assert.ok(zip.file('0_README_How_To_Test.txt'));
+
+  const docxBuf = await zip.file('1_Old_Thesis_Template.docx')!.async('arraybuffer');
+  const innerZip = await JSZip.loadAsync(docxBuf);
+  assert.ok(innerZip.file('word/document.xml'));
+  assert.ok(innerZip.file('docProps/core.xml'));
+});
+
+
 

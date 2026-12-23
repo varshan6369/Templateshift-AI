@@ -4,6 +4,7 @@ import {
   Ban,
   Crop,
   Image as ImageIcon,
+  Library,
   Loader2,
   Lock,
   Plus,
@@ -39,6 +40,7 @@ interface StepManifestProps {
   onUpdateSectionAction: (sectionId: string, action: SensitiveAction) => void;
   onToggleSectionKeepOriginal: (sectionId: string, keep: boolean) => void;
   onLockAllSensitiveSections?: () => void;
+  onOpenManifestLibrary?: () => void;
   onTogglePdfPageKeepOriginal: (pageNumber: number) => void;
   onAddSnippedAsset: (asset: VisualAsset) => void;
   onRemoveAsset: (assetId: string) => void;
@@ -56,6 +58,7 @@ export const StepManifest: React.FC<StepManifestProps> = ({
   onUpdateSectionAction,
   onToggleSectionKeepOriginal,
   onLockAllSensitiveSections,
+  onOpenManifestLibrary,
   onTogglePdfPageKeepOriginal,
   onAddSnippedAsset,
   onRemoveAsset,
@@ -153,7 +156,17 @@ export const StepManifest: React.FC<StepManifestProps> = ({
             Keep every emblem, logo, image, and fixed page straight from your original file, and lock names before AI writing begins.
           </p>
         </div>
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {onOpenManifestLibrary && (
+            <button
+              type="button"
+              onClick={onOpenManifestLibrary}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap ts-transition"
+            >
+              <Library className="w-4 h-4 text-slate-500" />
+              <span>University Library</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onGenerateManifest}

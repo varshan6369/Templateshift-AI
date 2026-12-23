@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Download,
   FileCheck2,
   FileText,
   Globe,
@@ -14,6 +15,7 @@ import {
   Upload,
   AlertTriangle,
 } from 'lucide-react';
+import { createSampleTestPackZipBlob } from '../lib/sampleTemplate';
 import type { ReferenceFile, TemplateDocument, TopicConfig } from '../types/workspace';
 
 interface StepInputsProps {
@@ -60,6 +62,22 @@ export const StepInputs: React.FC<StepInputsProps> = ({
   const [dragRefActive, setDragRefActive] = useState(false);
   const [dragTplActive, setDragTplActive] = useState(false);
   const [showPrefs, setShowPrefs] = useState(false);
+  const [isDownloadingPack, setIsDownloadingPack] = useState(false);
+
+  const handleDownloadTestPack = async () => {
+    setIsDownloadingPack(true);
+    try {
+      const blob = await createSampleTestPackZipBlob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'TemplateShift_Test_Files.zip';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } finally {
+      setIsDownloadingPack(false);
+    }
+  };
 
   const canProceed = Boolean(topic.title.trim().length >= 5 && template);
   const headingCount = template?.units.filter((u) => u.kind === 'heading').length ?? 0;
@@ -79,15 +97,27 @@ export const StepInputs: React.FC<StepInputsProps> = ({
             Keep your original college crest, images, margins, fonts, headers, footers, and names untouched while AI updates only the topic-specific writing.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onLoadSampleWorkspace}
-          disabled={isLoadingTemplate}
-          className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 whitespace-nowrap shrink-0 ts-transition disabled:opacity-60"
-        >
-          <BookOpen className="w-4 h-4" />
-          <span>Try Sample Thesis</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={handleDownloadTestPack}
+            disabled={isDownloadingPack || isLoadingTemplate}
+            className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0 ts-transition disabled:opacity-60"
+            title="Download sample .docx template, research paper, and Turnitin/Copyleaks report files"
+          >
+            <Download className="w-4 h-4" />
+            <span>{isDownloadingPack ? 'Preparing…' : 'Test Files (.zip)'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onLoadSampleWorkspace}
+            disabled={isLoadingTemplate}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 whitespace-nowrap shrink-0 ts-transition disabled:opacity-60"
+          >
+            <BookOpen className="w-4 h-4" />
+            <span>Try Sample Thesis</span>
+          </button>
+        </div>
       </div>
 
       {errorMessage && (

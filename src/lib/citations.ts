@@ -461,3 +461,287 @@ export function appendBibliographyToWordXml(
   }
   return documentXml.slice(0, bodyCloseIdx) + payload + documentXml.slice(bodyCloseIdx);
 }
+
+export interface CitationRenumberResult {
+  style: TopicConfig['citationStyle'];
+  updatedRewrittenTexts: Record<string, string>;
+  reorderedEvidenceCards: EvidenceCard[];
+  unitsUpdated: number;
+  citationsRenumbered: number;
+}
+
+function formatCompactRanges(nums: number[]): string {
+  const uniqueSorted = Array.from(new Set(nums)).sort((a, b) => a - b);
+  if (uniqueSorted.length === 0) return '';
+  const ranges: string[] = [];
+  let start = uniqueSorted[0];
+  let end = uniqueSorted[0];
+
+  for (let i = 1; i < uniqueSorted.length; i++) {
+    if (uniqueSorted[i] === end + 1) {
+      end = uniqueSorted[i];
+    } else {
+      ranges.push(end - start >= 2 ? `${start}–${end}` : end > start ? `${start}, ${end}` : `${start}`);
+      start = uniqueSorted[i];
+      end = uniqueSorted[i];
+    }
+  }
+  ranges.push(end - start >= 2 ? `${start}–${end}` : end > start ? `${start}, ${end}` : `${start}`);
+  return ranges.join(', ');
+}
+
+function formatShortAuthorYear(card: EvidenceCard): string {
+  const raw = (card.authorYear || '').trim();
+  if (raw) {
+    // Normalize "(2024)" or "Smith et al 2024" into "Smith et al., 2024"
+    const year = extractYear(raw || card.citationText);
+    const authorOnly = raw
+      .replace(/\(\s*\d{4}[a-z]?\s*\)/g, '')
+      .replace(/,?\s*\b(19|20)\d{2}[a-z]?\b/g, '')
+      .replace(/[,;.\s]+$/g, '')
+      .trim();
+    if (authorOnly && year) return `${authorOnly}, ${year}`;
+    return raw;
+  }
+  const year = extractYear(card.citationText) || 'n.d.';
+  const surname = extractPrimarySurname(card.citationText);
+  return surname ? `${surname[0].toUpperCase()}${surname.slice(1)}, ${year}` : `Source, ${year}`;
+}
+
+/**
+ * Consistently renumbers / normalizes in-text citations across all chapters of the
+ * template and reorders approved Evidence Cards so the Bibliography stays 100% synced.
+ *
+ * - Vancouver / IEEE: assigns sequential numbers [1], [2], [1–3] strictly by first
+ *   appearance across chapters (converting both existing [N] and matching author-year citations).
+ * - APA / Harvard: converts numeric [N] brackets into standardized author-year citations,
+ *   sorts multi-citation parenthetical groups alphabetically, and orders cards alphabetically.
+ */
+export function renumberCitationsAcrossChapters(
+  template: TemplateDocument,
+  rewrittenTexts: Record<string, string>,
+  evidenceCards: EvidenceCard[],
+  targetStyle: TopicConfig['citationStyle']
+): CitationRenumberResult {
+  const effectiveStyle: TopicConfig['citationStyle'] =
+    targetStyle === 'Auto-match' ? 'APA' : targetStyle;
+  const isNumeric = effectiveStyle === 'Vancouver' || effectiveStyle === 'IEEE';
+
+  const approvedCards = evidenceCards.filter((c) => c.included);
+  const unapprovedCards = evidenceCards.filter((c) => !c.included);
+
+  if (approvedCards.length === 0) {
+    return {
+      style: effectiveStyle,
+      updatedRewrittenTexts: { ...rewrittenTexts },
+      reorderedEvidenceCards: [...evidenceCards],
+      unitsUpdated: 0,
+      citationsRenumbered: 0,
+    };
+  }
+
+  const sectionById = new Map(template.sections.map((s) => [s.id, s]));
+  const orderedSections = [...template.sections].sort((a, b) => a.pageStart - b.pageStart);
+  const sectionRank = new Map(orderedSections.map((s, idx) => [s.id, idx]));
+
+  const bodyUnits = template.units
+    .filter((u) => {
+      if (u.locked || u.kind === 'header' || u.kind === 'footer') return false;
+      const sec = sectionById.get(u.sectionId);
+      if (sec?.kind === 'references' || sec?.kind === 'certificate_or_approval') return false;
+      if (sec?.keepOriginalUnchanged || (sec?.sensitive && sec.sensitiveAction === 'keep_original')) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const ra = sectionRank.get(a.sectionId) ?? 0;
+      const rb = sectionRank.get(b.sectionId) ?? 0;
+      if (ra !== rb) return ra - rb;
+      return a.pageNumber - b.pageNumber;
+    });
+
+  const cardLookup = approvedCards.map((card, originalIdx) => ({
+    card,
+    originalNumber: originalIdx + 1,
+    surname: extractPrimarySurname(card.authorYear || card.citationText),
+    year: extractYear(card.authorYear || card.citationText),
+    shortLabel: formatShortAuthorYear(card),
+  }));
+
+  const updatedRewrittenTexts: Record<string, string> = { ...rewrittenTexts };
+  let unitsUpdated = 0;
+  let citationsRenumbered = 0;
+
+  if (isNumeric) {
+    const firstAppearanceOrder: number[] = [];
+    const cardIdxToNewNum = new Map<number, number>();
+
+    const assignNumber = (cardIdx: number): number => {
+      const existing = cardIdxToNewNum.get(cardIdx);
+      if (existing) return existing;
+      const nextNum = firstAppearanceOrder.length + 1;
+      firstAppearanceOrder.push(cardIdx);
+      cardIdxToNewNum.set(cardIdx, nextNum);
+      return nextNum;
+    };
+
+    const parenAuthorYearRe = /\(([^()]{3,140}?\b(?:19|20)\d{2}[a-z]?[^()]{0,16})\)/gi;
+    const numericBracketRe = /\[(\d{1,3}(?:\s*[,;\-–]\s*\d{1,3})*)\]/g;
+
+    for (const unit of bodyUnits) {
+      const current =
+        typeof rewrittenTexts[unit.id] === 'string' ? rewrittenTexts[unit.id] : unit.text;
+      let next = current;
+
+      // 1. Replace existing [N] bracket citations referencing approved cards (by original index)
+      next = next.replace(numericBracketRe, (fullMatch, inner: string) => {
+        const nums = inner
+          .split(/[,;]+/)
+          .flatMap((token) => {
+            const range = token.trim().match(/^(\d+)\s*[\-–]\s*(\d+)$/);
+            if (range) {
+              const a = Number(range[1]);
+              const b = Number(range[2]);
+              if (b >= a && b - a <= 25) {
+                return Array.from({ length: b - a + 1 }, (_, i) => a + i);
+              }
+            }
+            const single = Number(token.trim());
+            return Number.isFinite(single) && single > 0 ? [single] : [];
+          });
+
+        if (nums.length === 0) return fullMatch;
+        const allValid = nums.every((n) => n >= 1 && n <= cardLookup.length);
+        if (!allValid) return fullMatch;
+
+        const mapped = nums.map((n) => assignNumber(n - 1));
+        citationsRenumbered += mapped.length;
+        return `[${formatCompactRanges(mapped)}]`;
+      });
+
+      // 2. Convert matching parenthetical author-year citations into sequential numeric brackets
+      next = next.replace(parenAuthorYearRe, (fullMatch, inner: string) => {
+        const parts = inner.split(';').map((p) => p.trim()).filter(Boolean);
+        const matchedNums: number[] = [];
+        let allMatched = parts.length > 0;
+
+        for (const part of parts) {
+          const yearMatch = part.match(/\b((?:19|20)\d{2})[a-z]?\b/);
+          const authorMatch = part.match(/^(?:see\s+|e\.g\.,?\s*|cf\.\s*)?([A-ZÀ-Ÿ][A-Za-zÀ-ÿ'-]{1,})/);
+          if (!yearMatch || !authorMatch) {
+            allMatched = false;
+            break;
+          }
+          const surname = authorMatch[1].toLowerCase();
+          const year = yearMatch[1];
+          const cardIdx = cardLookup.findIndex(
+            (ci) =>
+              (ci.surname && ci.surname === surname && (!ci.year || ci.year.startsWith(year))) ||
+              (ci.card.citationText.toLowerCase().includes(surname) &&
+                ci.card.citationText.includes(year))
+          );
+          if (cardIdx === -1) {
+            allMatched = false;
+            break;
+          }
+          matchedNums.push(assignNumber(cardIdx));
+        }
+
+        if (!allMatched || matchedNums.length === 0) return fullMatch;
+        citationsRenumbered += matchedNums.length;
+        return `[${formatCompactRanges(matchedNums)}]`;
+      });
+
+      if (next !== current) {
+        updatedRewrittenTexts[unit.id] = next;
+        unitsUpdated += 1;
+      }
+    }
+
+    // Reorder approved cards strictly by first appearance; append any uncited cards afterward
+    const seen = new Set(firstAppearanceOrder);
+    const reorderedApproved: EvidenceCard[] = [
+      ...firstAppearanceOrder.map((idx) => approvedCards[idx]),
+      ...approvedCards.filter((_, idx) => !seen.has(idx)),
+    ];
+
+    return {
+      style: effectiveStyle,
+      updatedRewrittenTexts,
+      reorderedEvidenceCards: [...reorderedApproved, ...unapprovedCards],
+      unitsUpdated,
+      citationsRenumbered,
+    };
+  }
+
+  // Author-Year normalization (APA / Harvard)
+  const numericBracketRe = /\[(\d{1,3}(?:\s*[,;\-–]\s*\d{1,3})*)\]/g;
+  const parenAuthorYearRe = /\(([^()]{3,160}?\b(?:19|20)\d{2}[a-z]?[^()]{0,16})\)/gi;
+
+  for (const unit of bodyUnits) {
+    const current =
+      typeof rewrittenTexts[unit.id] === 'string' ? rewrittenTexts[unit.id] : unit.text;
+    let next = current;
+
+    // 1. Convert [N] bracket references pointing to approved cards into (Author, Year)
+    next = next.replace(numericBracketRe, (fullMatch, inner: string) => {
+      const nums = inner
+        .split(/[,;]+/)
+        .flatMap((token) => {
+          const range = token.trim().match(/^(\d+)\s*[\-–]\s*(\d+)$/);
+          if (range) {
+            const a = Number(range[1]);
+            const b = Number(range[2]);
+            if (b >= a && b - a <= 25) {
+              return Array.from({ length: b - a + 1 }, (_, i) => a + i);
+            }
+          }
+          const single = Number(token.trim());
+          return Number.isFinite(single) && single > 0 ? [single] : [];
+        });
+
+      if (nums.length === 0 || !nums.every((n) => n >= 1 && n <= cardLookup.length)) {
+        return fullMatch;
+      }
+      const labels = Array.from(new Set(nums.map((n) => cardLookup[n - 1].shortLabel))).sort((a, b) =>
+        a.localeCompare(b)
+      );
+      citationsRenumbered += nums.length;
+      return `(${labels.join('; ')})`;
+    });
+
+    // 2. Alphabetically sort multi-citation parenthetical groups: (Zhou, 2023; Adams, 2021) -> (Adams, 2021; Zhou, 2023)
+    next = next.replace(parenAuthorYearRe, (fullMatch, inner: string) => {
+      if (!inner.includes(';')) return fullMatch;
+      const parts = inner.split(';').map((p) => p.trim()).filter(Boolean);
+      if (parts.length < 2) return fullMatch;
+      const allLookLikeCitations = parts.every(
+        (p) => /\b(19|20)\d{2}[a-z]?\b/.test(p) && /^[A-ZÀ-Ÿ]/.test(p)
+      );
+      if (!allLookLikeCitations) return fullMatch;
+      const sorted = [...parts].sort((a, b) => a.localeCompare(b));
+      const rebuilt = `(${sorted.join('; ')})`;
+      if (rebuilt !== fullMatch) citationsRenumbered += parts.length;
+      return rebuilt;
+    });
+
+    if (next !== current) {
+      updatedRewrittenTexts[unit.id] = next;
+      unitsUpdated += 1;
+    }
+  }
+
+  const reorderedApproved = [...approvedCards].sort((a, b) =>
+    (a.authorYear || a.citationText || '').localeCompare(b.authorYear || b.citationText || '')
+  );
+
+  return {
+    style: effectiveStyle,
+    updatedRewrittenTexts,
+    reorderedEvidenceCards: [...reorderedApproved, ...unapprovedCards],
+    unitsUpdated,
+    citationsRenumbered,
+  };
+}
+

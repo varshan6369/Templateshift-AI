@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Download,
   ExternalLink,
+  FileDiff,
   FileSearch,
   GitBranch,
   Loader2,
@@ -26,6 +27,7 @@ import {
 import type {
   AuditResult,
   EvidenceCard,
+  ExternalSimilarityReport,
   PreservationManifest,
   ReferenceFile,
   RewriteMode,
@@ -50,6 +52,8 @@ import {
   buildFormattedBibliography,
   buildRisExport,
 } from '../lib/citations';
+import { buildSupervisorReviewHtml } from '../lib/supervisorReport';
+import { ExternalSimilarityCard } from './ExternalSimilarityCard';
 
 type ReviewViewMode = 'side-by-side' | 'diff' | 'a4-preview';
 
@@ -65,8 +69,11 @@ interface StepReviewExportProps {
   onToggleBibliography?: (include: boolean) => void;
   includeAiDisclosure?: boolean;
   onToggleAiDisclosure?: (include: boolean) => void;
+  externalSimilarityReport?: ExternalSimilarityReport | null;
+  onChangeExternalSimilarityReport?: (next: ExternalSimilarityReport | null) => void;
   onLockAllSensitiveSections?: () => void;
   onParaphraseUnit?: (unitId: string, matchedPhrases: string[]) => Promise<void>;
+  onRenumberCitations?: () => { style: string; unitsUpdated: number; citationsRenumbered: number } | null;
   selectedSectionId: string | null;
   focusedUnitId: string | null;
   isFixingLeakage: boolean;
@@ -97,8 +104,11 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
   onToggleBibliography,
   includeAiDisclosure = true,
   onToggleAiDisclosure,
+  externalSimilarityReport = null,
+  onChangeExternalSimilarityReport,
   onLockAllSensitiveSections,
   onParaphraseUnit,
+  onRenumberCitations,
   selectedSectionId,
   focusedUnitId,
   isFixingLeakage,
@@ -124,6 +134,7 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
   const [exportChecklistOpen, setExportChecklistOpen] = useState(false);
   const [paraphrasingUnitId, setParaphrasingUnitId] = useState<string | null>(null);
   const [paraphraseError, setParaphraseError] = useState<string | null>(null);
+  const [renumberNote, setRenumberNote] = useState<string | null>(null);
   const [flowchartOpen, setFlowchartOpen] = useState(false);
   const [draftFlowTitle, setDraftFlowTitle] = useState('');
   const [draftFlowSubtitle, setDraftFlowSubtitle] = useState('');
@@ -607,6 +618,36 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => {
+                const html = buildSupervisorReviewHtml({
+                  template,
+                  topic,
+                  manifest,
+                  evidenceCards,
+                  rewrittenTexts,
+                  audit,
+                  similarity: similarityReport,
+                  externalSimilarityReport,
+                  citationSync,
+                  bibliography,
+                  includeAiDisclosure,
+                });
+                const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${sanitizeCsvOrFilename(topic.title.slice(0, 48) || template.fileName.replace(/\.[^.]+$/, ''))}_SupervisorReview.html`;
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+              title="Export standalone printable diff report for your supervisor or guide"
+            >
+              <FileDiff className="w-4 h-4" />
+              <span>Supervisor Diff</span>
+            </button>
+            <button
+              type="button"
               onClick={() => window.print()}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
             >
@@ -1072,6 +1113,17 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
           </section>
         )}
 
+        {/* Turnitin / Copyleaks External Similarity Report Summary */}
+        {onChangeExternalSimilarityReport && (
+          <ExternalSimilarityCard
+            report={externalSimilarityReport}
+            localEstimatePercent={
+              similarityReport?.hasReferences ? similarityReport.overallScorePercent : null
+            }
+            onChangeReport={onChangeExternalSimilarityReport}
+          />
+        )}
+
         {/* Citation Cross-Check, Bibliography & Zotero/Mendeley Export */}
         {citationSync && (
           <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -1107,6 +1159,26 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {bibliography.totalCount > 0 && onRenumberCitations && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const res = onRenumberCitations();
+                      if (res) {
+                        setRenumberNote(
+                          res.unitsUpdated > 0
+                            ? `Synced ${res.citationsRenumbered} citation${res.citationsRenumbered === 1 ? '' : 's'} across ${res.unitsUpdated} unit${res.unitsUpdated === 1 ? '' : 's'} (${res.style}).`
+                            : `Citations & bibliography are already synced (${res.style}).`
+                        );
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-md hover:bg-indigo-100 whitespace-nowrap"
+                    title="Consistently renumber or alphabetize citations across all chapters"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Renumber &amp; Sync</span>
+                  </button>
+                )}
                 {bibliography.totalCount > 0 && (
                   <>
                     <button
@@ -1153,6 +1225,19 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                 </button>
               </div>
             </div>
+
+            {renumberNote && (
+              <div className="px-4 py-2 border-t border-emerald-100 bg-emerald-50/60 text-[11px] text-emerald-900 flex items-center justify-between gap-2">
+                <span>{renumberNote}</span>
+                <button
+                  type="button"
+                  onClick={() => setRenumberNote(null)}
+                  className="font-medium hover:underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
 
             {citationOpen && (
               <div className="border-t border-slate-200 bg-slate-50/70 p-4 space-y-4">
@@ -1714,6 +1799,19 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                       ? `${similarityReport.overallScorePercent.toFixed(1)}% (${similarityReport.flaggedUnitsCount} flagged)`
                       : 'No papers uploaded',
                   },
+                  ...(externalSimilarityReport
+                    ? [
+                        {
+                          ok: externalSimilarityReport.overallSimilarityPercent < 15,
+                          label: `External report (${externalSimilarityReport.provider === 'copyleaks' ? 'Copyleaks' : 'Turnitin'})`,
+                          detail: `${externalSimilarityReport.overallSimilarityPercent.toFixed(1)}%${
+                            externalSimilarityReport.reportDate
+                              ? ` · ${externalSimilarityReport.reportDate}`
+                              : ''
+                          }`,
+                        },
+                      ]
+                    : []),
                   {
                     ok: (audit?.studentActionItemsCount ?? 0) === 0,
                     label: 'Placeholders requiring author data',
@@ -1793,6 +1891,34 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                     className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 rounded hover:bg-slate-200"
                   >
                     Download .ris
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const html = buildSupervisorReviewHtml({
+                        template,
+                        topic,
+                        manifest,
+                        evidenceCards,
+                        rewrittenTexts,
+                        audit,
+                        similarity: similarityReport,
+                        externalSimilarityReport,
+                        citationSync,
+                        bibliography,
+                        includeAiDisclosure,
+                      });
+                      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `${sanitizeCsvOrFilename(topic.title.slice(0, 48) || template.fileName.replace(/\.[^.]+$/, ''))}_SupervisorReview.html`;
+                      a.click();
+                      setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    }}
+                    className="px-2.5 py-1 text-[11px] font-medium text-indigo-800 bg-indigo-50 rounded hover:bg-indigo-100"
+                  >
+                    Supervisor Diff (.html)
                   </button>
                 </div>
               )}

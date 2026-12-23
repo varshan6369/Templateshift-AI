@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
+  Layers,
   Loader2,
   Pause,
   Play,
@@ -37,6 +38,8 @@ interface StepRewriteProps {
   onUpdateSectionAction: (sectionId: string, action: SensitiveAction) => void;
   onToggleSectionKeepOriginal: (sectionId: string, keep: boolean) => void;
   onUpdateSectionDataNote: (sectionId: string, note: string) => void;
+  onOpenBatchQueue?: () => void;
+  batchQueueCount?: number;
   onNext: () => void;
 }
 
@@ -60,6 +63,8 @@ export const StepRewrite: React.FC<StepRewriteProps> = ({
   onUpdateSectionAction,
   onToggleSectionKeepOriginal,
   onUpdateSectionDataNote,
+  onOpenBatchQueue,
+  batchQueueCount = 0,
   onNext,
 }) => {
   const [expandedDataId, setExpandedDataId] = useState<string | null>(null);
@@ -134,6 +139,17 @@ export const StepRewrite: React.FC<StepRewriteProps> = ({
               <option value={2}>2× (Faster)</option>
             </select>
           </div>
+
+          {onOpenBatchQueue && (
+            <button
+              type="button"
+              onClick={onOpenBatchQueue}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap ts-transition"
+            >
+              <Layers className="w-3.5 h-3.5 text-slate-500" />
+              <span>Batch Queue{batchQueueCount > 0 ? ` (${batchQueueCount})` : ''}</span>
+            </button>
+          )}
 
           {!isRunningAll ? (
             <button
