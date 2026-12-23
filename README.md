@@ -88,4 +88,4 @@ The server listens on `PORT` (default `3000`).
 
 ## License
 
-Proprietary commercial license. See [LICENSE](./LICENSE) for terms.
+Licensed under the Apache License, Version 2.0. See [LICENSE](./LICENSE) for details.
