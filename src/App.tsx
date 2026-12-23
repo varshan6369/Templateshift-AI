@@ -86,13 +86,13 @@ import type {
 } from './types/workspace';
 
 const FALLBACK_WRITING_MODEL_ORDER = [
-  'gemini-3-flash-preview',
-  'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
   'gemini-3.5-flash-lite',
   'gemini-flash-lite-latest',
   'gemini-3.8-flash',
   'gemini-3.5-flash',
+  'gemini-3-flash-preview',
+  'gemini-4-hydrogen',
   'gemini-4-argon',
   'gemini-4-carbon',
 ];
@@ -200,7 +200,7 @@ export default function App() {
       : 'Restored your in-tab draft after refresh. Closing this tab clears everything automatically.';
   });
 
-  const [model, setModel] = useState<string>(() => restored?.model || 'gemini-3-flash-preview');
+  const [model, setModel] = useState<string>(() => restored?.model || 'gemini-3.1-flash-lite');
   const [availableModels, setAvailableModels] = useState<AvailableModelInfo[]>([]);
   const [accuracyMode, setAccuracyMode] = useState<AccuracyMode>(() => restored?.accuracyMode || 'balanced');
   const [enableSearchGrounding, setEnableSearchGrounding] = useState<boolean>(
@@ -1817,17 +1817,24 @@ export default function App() {
               )
             );
 
-            const selectedChunks = selectRelevantChunks(
-              allChunks,
-              `${workingProject.topic.title} ${section.title} ${units
-                .slice(0, 4)
-                .map((u) => u.text)
-                .join(' ')}`,
-              5,
-              7000
-            );
+            const batchWordSum = units.reduce((sum, u) => sum + (u.wordCount || 0), 0);
+            const needsRefs =
+              section.kind !== 'front_matter' &&
+              section.kind !== 'header_footer' &&
+              batchWordSum > 40;
+            const selectedChunks = needsRefs
+              ? selectRelevantChunks(
+                  allChunks,
+                  `${workingProject.topic.title} ${section.title} ${units
+                    .slice(0, 4)
+                    .map((u) => u.text)
+                    .join(' ')}`,
+                  5,
+                  7000
+                )
+              : [];
 
-            const unitBatches = buildRewriteBatches(units, 20, 12_000);
+            const unitBatches = buildRewriteBatches(units, 35, 18_000);
             for (let bIdx = 0; bIdx < unitBatches.length; bIdx++) {
               if (controller.signal.aborted) {
                 throw new DOMException('Aborted', 'AbortError');

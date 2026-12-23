@@ -5,7 +5,7 @@ import type {
   TemplateSection,
   TextUnit,
 } from '../types/workspace';
-import { verifyUnitPrecision } from './precisionVerifier';
+import { verifyUnitPrecision } from './precisionVerifier.ts';
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

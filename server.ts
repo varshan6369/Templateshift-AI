@@ -102,27 +102,28 @@ app.use('/api/gemini/paraphrase-unit', rateLimitMiddleware(geminiWriteLimiter, '
 app.use('/api/citations', rateLimitMiddleware(citationLimiter, 'citation'));
 
 const ALLOWED_MODEL_RE = /^[a-zA-Z0-9._-]+$/;
-const DEFAULT_MODEL = 'gemini-3-flash-preview';
+const DEFAULT_MODEL = 'gemini-3.1-flash-lite';
 
 const DEPRECATED_MODEL_RE = /^(?:gemini-1\.|gemini-2\.0|gemini-2\.5|gemini-pro$|imagen-)/i;
 
 const CURATED_WRITING_MODELS = [
-  { id: 'gemini-3-flash-preview', displayName: 'Gemini 3 Flash — Fast & Balanced (Free Tier)', tier: 'free' },
-  { id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen — Free Tier Friendly', tier: 'free' },
-  { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash — Balanced Writing', tier: 'free' },
+  { id: 'gemini-3.1-flash-lite', displayName: 'Gemini 3.1 Flash Lite — Ultra Fast Default (Free Tier)', tier: 'free' },
   { id: 'gemini-3.5-flash-lite', displayName: 'Gemini 3.5 Flash Lite — Ultra Fast / Low Cost', tier: 'free' },
-  { id: 'gemini-3.1-flash-lite', displayName: 'Gemini 3.1 Flash Lite — Ultra Fast (Free Tier)', tier: 'free' },
+  { id: 'gemini-flash-lite-latest', displayName: 'Gemini Flash Lite Latest — Fast Fallback', tier: 'free' },
+  { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash — Balanced Writing', tier: 'free' },
+  { id: 'gemini-3-flash-preview', displayName: 'Gemini 3 Flash Preview — Alternative (May Be Slower)', tier: 'free' },
+  { id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen — Alternative Free Tier', tier: 'free' },
   { id: 'gemini-4-argon', displayName: 'Gemini 4 Argon — Higher Accuracy (If on Key)', tier: 'paid' },
   { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon — Deep Reasoning (If on Key)', tier: 'paid' },
 ] as const;
 
 const FAILOVER_WRITING_MODELS = [
-  'gemini-3-flash-preview',
   'gemini-3.1-flash-lite',
-  'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
   'gemini-flash-lite-latest',
   'gemini-3.8-flash',
+  'gemini-3-flash-preview',
+  'gemini-4-hydrogen',
 ] as const;
 
 let rotationCursor = 0;
@@ -209,14 +210,14 @@ function getCandidateModels(requestedModel: string, allowModelFailover: boolean)
   const ordered: string[] = [requestedModel, ...rotatedPool];
   const unique = Array.from(new Set(ordered));
   const healthy = unique.filter((id) => !isModelCoolingDown(id));
-  // Always keep at least one fallback attempt if everything happens to be cooled down
-  return healthy.length > 0 ? healthy : unique.slice(0, 2);
+  // Bound failover chain to 4 attempts per client so failover stays comfortably inside client timeouts
+  return (healthy.length > 0 ? healthy : unique).slice(0, 4);
 }
 
 async function runSingleClientWithModelFailover(
   ai: GoogleGenAI,
   requestBody: any,
-  opts?: { allowModelFailover?: boolean }
+  opts?: { allowModelFailover?: boolean; timeoutMs?: number }
 ): Promise<{
   interaction: any;
   modelUsed: string;
@@ -225,6 +226,7 @@ async function runSingleClientWithModelFailover(
   fallbackNotice?: string;
 }> {
   const allowModelFailover = opts?.allowModelFailover ?? true;
+  const timeoutMs = opts?.timeoutMs ?? 22_000;
   const requestedModel = String(requestBody.model || DEFAULT_MODEL);
   const candidates = getCandidateModels(requestedModel, allowModelFailover);
   const hasSearchTool = Array.isArray(requestBody.tools) && requestBody.tools.length > 0;
@@ -238,13 +240,11 @@ async function runSingleClientWithModelFailover(
       model: candidateModel,
     };
 
-    // Match thinking level safely when failing over to flash-lite / non-lite models
+    // Match thinking level safely when failing over onto flash-lite models without overriding 'minimal' speed mode
     if (baseBody.generation_config?.thinking_level) {
       const currentLevel = baseBody.generation_config.thinking_level;
       if (/flash-lite/i.test(candidateModel) && currentLevel === 'low') {
         baseBody.generation_config = { ...baseBody.generation_config, thinking_level: 'minimal' };
-      } else if (!/flash-lite/i.test(candidateModel) && currentLevel === 'minimal') {
-        baseBody.generation_config = { ...baseBody.generation_config, thinking_level: 'low' };
       }
     }
 
@@ -253,9 +253,9 @@ async function runSingleClientWithModelFailover(
       delete baseBody.tools;
     }
 
-    const callWithTimeout = <T,>(promise: Promise<T>, ms = 45_000): Promise<T> =>
+    const callWithTimeout = <T,>(promise: Promise<T>, ms = timeoutMs): Promise<T> =>
       new Promise<T>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`Gemini upstream timeout after ${ms / 1000}s`)), ms);
+        const timer = setTimeout(() => reject(new Error(`Gemini upstream timeout after ${Math.round(ms / 1000)}s`)), ms);
         promise.then(
           (val) => {
             clearTimeout(timer);
@@ -333,7 +333,7 @@ async function runSingleClientWithModelFailover(
 async function runInteractionWithFailover(
   aiInput: GoogleGenAI | GoogleGenAI[],
   requestBody: any,
-  opts?: { allowModelFailover?: boolean }
+  opts?: { allowModelFailover?: boolean; timeoutMs?: number }
 ): Promise<{
   interaction: any;
   modelUsed: string;
@@ -497,6 +497,10 @@ function sendApiError(res: Response, err: unknown) {
     status = 503;
     code = 'service_unavailable';
     friendly = 'This model is temporarily busy. Please try again in a moment or switch to Gemini 3.1 Flash Lite.';
+  } else if (/timeout|timed out/i.test(rawMessage)) {
+    status = 504;
+    code = 'upstream_timeout';
+    friendly = 'The AI service took too long to respond on this batch. Retrying automatically or lowering concurrency may help.';
   } else if (/404|NOT_FOUND|deprecated|no longer available|not found/i.test(rawMessage)) {
     status = 404;
     code = 'model_unavailable';
@@ -563,12 +567,16 @@ app.post('/api/gemini/models', async (req: Request, res: Response) => {
     }
 
     // Verify the active writing model works (fail over across models and keys automatically)
-    const { modelUsed, modelFallbackUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
-      model,
-      input: 'Reply READY',
-      generation_config: { thinking_level: /flash-lite/i.test(model) ? 'minimal' : 'low' },
-      store: false,
-    });
+    const { modelUsed, modelFallbackUsed, fallbackNotice } = await runInteractionWithFailover(
+      clients,
+      {
+        model,
+        input: 'Reply READY',
+        generation_config: { thinking_level: /flash-lite/i.test(model) ? 'minimal' : 'low' },
+        store: false,
+      },
+      { timeoutMs: 8_000 }
+    );
 
     res.json({
       ok: true,
@@ -588,12 +596,16 @@ app.post('/api/gemini/test', async (req: Request, res: Response) => {
   try {
     const model = getSafeModel(req.body?.model);
     const clients = getGeminiClients();
-    const { modelUsed, modelFallbackUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
-      model,
-      input: 'Reply READY',
-      generation_config: { thinking_level: /flash-lite/i.test(model) ? 'minimal' : 'low' },
-      store: false,
-    });
+    const { modelUsed, modelFallbackUsed, fallbackNotice } = await runInteractionWithFailover(
+      clients,
+      {
+        model,
+        input: 'Reply READY',
+        generation_config: { thinking_level: /flash-lite/i.test(model) ? 'minimal' : 'low' },
+        store: false,
+      },
+      { timeoutMs: 8_000 }
+    );
     res.json({
       ok: true,
       model: modelUsed,
@@ -1150,34 +1162,38 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
         ].join('\n\n');
 
         const activeModel = modelUsed || model;
-        const repairRun = await runInteractionWithFailover(clients, {
-          model: activeModel,
-          input: repairPrompt,
-          generation_config: getThinkingConfig(activeModel, 'balanced'),
-          system_instruction: systemInstruction,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
-              type: 'object',
-              properties: {
-                replacements: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      id: { type: 'string' },
-                      text: { type: 'string' },
+        const repairRun = await runInteractionWithFailover(
+          clients,
+          {
+            model: activeModel,
+            input: repairPrompt,
+            generation_config: getThinkingConfig(activeModel, 'balanced'),
+            system_instruction: systemInstruction,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  replacements: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string' },
+                        text: { type: 'string' },
+                      },
+                      required: ['id', 'text'],
                     },
-                    required: ['id', 'text'],
                   },
                 },
+                required: ['replacements'],
               },
-              required: ['replacements'],
             },
+            store: false,
           },
-          store: false,
-        });
+          { timeoutMs: 18_000 }
+        );
 
         const repairedParsed = parseJsonSafe<{ replacements: Array<{ id: string; text: string }> }>(
           repairRun.interaction.output_text
@@ -1872,6 +1888,11 @@ app.post('/api/citations/verify', async (req: Request, res: Response) => {
   }
 });
 
+// Return JSON 404 for unknown API routes instead of falling through to SPA HTML
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'API endpoint not found.', code: 'not_found' });
+});
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
@@ -1884,10 +1905,15 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    if (fs.existsSync(distDir)) {
+    const indexHtml = path.join(distDir, 'index.html');
+    if (fs.existsSync(indexHtml)) {
       app.use(express.static(distDir));
       app.get('*', (_req, res) => {
-        res.sendFile(path.join(distDir, 'index.html'));
+        res.sendFile(indexHtml);
+      });
+    } else {
+      app.get('*', (_req, res) => {
+        res.status(503).send('Build output missing. Run "npm run build" before starting in production mode.');
       });
     }
   }

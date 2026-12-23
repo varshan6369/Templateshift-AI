@@ -18,7 +18,7 @@ export interface ApiOptions {
 }
 
 const DEFAULT_RETRY_DELAYS = [800, 1800];
-const CLIENT_REQUEST_TIMEOUT_MS = 60_000;
+const CLIENT_REQUEST_TIMEOUT_MS = 95_000;
 
 export class ApiClientError extends Error {
   status: number;
@@ -90,11 +90,12 @@ async function postJsonWithRetry<T>(
     } catch (err) {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       if (err instanceof ApiClientError) {
-        if (err.code || err.status < 500) throw err;
+        const retryableServerTimeout = err.code === 'upstream_timeout' || err.status === 504;
+        if (!retryableServerTimeout && (err.code || err.status < 500)) throw err;
       }
       const isTimeoutAbort = err instanceof DOMException && err.name === 'AbortError' && !signal?.aborted;
       lastError = isTimeoutAbort
-        ? new Error('Server request timed out after 60s')
+        ? new Error('Server request timed out after 95s')
         : err instanceof Error
         ? err
         : new Error(String(err));
