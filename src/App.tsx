@@ -52,6 +52,10 @@ import {
   selectRelevantChunks,
 } from './lib/audit';
 import { verifyDocumentPrecision } from './lib/precisionVerifier';
+import {
+  packSectionsIntoRewriteJobs,
+  type PackedSectionRewriteJob,
+} from './lib/rewriteOptimization';
 import { buildRewriteBatches, isLexicalUnit } from './lib/sectionBuilder';
 import {
   ApiClientError,
@@ -204,7 +208,7 @@ export default function App() {
   );
   const [concurrency, setConcurrency] = useState<1 | 2 | 3 | 4>(() => {
     const c = restored?.concurrency;
-    return c === 1 || c === 2 || c === 3 || c === 4 ? c : 2;
+    return c === 1 || c === 2 || c === 3 || c === 4 ? c : 4;
   });
   const [pacingDelayMs, setPacingDelayMs] = useState<0 | 1500 | 3000 | 5000>(() => {
     const p = restored?.pacingDelayMs;
@@ -355,9 +359,11 @@ export default function App() {
       } catch {
         // Never disrupt active work if browser blocks sessionStorage
       }
-    }, 500);
+    }, isRunningAll || isRunningPipeline ? 2500 : 500);
     return () => window.clearTimeout(timer);
   }, [
+    isRunningAll,
+    isRunningPipeline,
     activeTab,
     model,
     accuracyMode,
@@ -409,17 +415,17 @@ export default function App() {
 
   const evidenceCards = grounding?.evidenceCards ?? [];
 
-  // Compute live quality audit whenever template, manifest, rewritten text, or evidence sheet changes
+  // Compute live quality audit and precision verification once active writing waves settle
+  // so batch commits do not stall the UI thread mid-rewrite
   const audit = useMemo(() => {
-    if (!template) return null;
+    if (!template || isRunningAll) return null;
     return auditDocument(template, manifest, rewrittenTexts, evidenceCards);
-  }, [template, manifest, rewrittenTexts, evidenceCards]);
+  }, [template, manifest, rewrittenTexts, evidenceCards, isRunningAll]);
 
-  // Compute zero-latency per-paragraph precision verification live
   const precisionSummary = useMemo(() => {
-    if (!template) return null;
+    if (!template || isRunningAll) return null;
     return verifyDocumentPrecision(template, manifest, rewrittenTexts, evidenceCards, references);
-  }, [template, manifest, rewrittenTexts, evidenceCards, references]);
+  }, [template, manifest, rewrittenTexts, evidenceCards, references, isRunningAll]);
 
   const allReferenceChunks = useMemo(() => chunkReferenceFiles(references), [references]);
 
@@ -706,8 +712,23 @@ export default function App() {
     );
   };
 
-  const rewriteSingleSectionInternal = async (
-    sectionId: string,
+  const updateSectionsStatus = (
+    sectionIds: string[],
+    patch: Partial<TemplateDocument['sections'][number]>
+  ) => {
+    const idSet = new Set(sectionIds);
+    setTemplate((prev) =>
+      prev
+        ? {
+            ...prev,
+            sections: prev.sections.map((s) => (idSet.has(s.id) ? { ...s, ...patch } : s)),
+          }
+        : prev
+    );
+  };
+
+  const rewriteJobInternal = async (
+    job: PackedSectionRewriteJob,
     signal?: AbortSignal,
     rewriteMode: RewriteMode = 'rewrite',
     overrides?: {
@@ -716,25 +737,27 @@ export default function App() {
     }
   ): Promise<void> => {
     if (!template) return;
-    const section = template.sections.find((s) => s.id === sectionId);
-    if (!section) return;
+    const primary = job.primarySection;
+    const jobLabel = job.isMultiSection
+      ? `${job.sections.length} compact sections (${primary.title} + ${job.sections.length - 1} more)`
+      : `"${primary.title}"`;
 
-    if (section.keepOriginalUnchanged || (section.sensitive && section.sensitiveAction === 'keep_original')) {
-      updateSectionStatus(sectionId, { status: 'skipped', lastError: undefined });
-      pushLog('info', 3, `Kept section "${section.title}" unchanged.`, sectionId);
+    if (
+      !job.isMultiSection &&
+      (primary.keepOriginalUnchanged || (primary.sensitive && primary.sensitiveAction === 'keep_original'))
+    ) {
+      updateSectionsStatus(job.sectionIds, { status: 'skipped', lastError: undefined });
+      pushLog('info', 3, `Kept section "${primary.title}" unchanged.`, primary.id);
       return;
     }
 
-    const unitIdSet = new Set(section.unitIds);
-    const units = template.units.filter(
-      (u) => unitIdSet.has(u.id) && !u.locked && isLexicalUnit(u.text)
-    );
+    const units = job.units;
     if (units.length === 0) {
-      updateSectionStatus(sectionId, { status: 'skipped', lastError: undefined });
+      updateSectionsStatus(job.sectionIds, { status: 'skipped', lastError: undefined });
       return;
     }
 
-    updateSectionStatus(sectionId, { status: 'processing', lastError: undefined });
+    updateSectionsStatus(job.sectionIds, { status: 'processing', lastError: undefined });
 
     const effectiveManifest =
       overrides?.manifestOverride !== undefined ? overrides.manifestOverride : manifest;
@@ -749,18 +772,26 @@ export default function App() {
       .filter((b) => b.active)
       .map((b) => b.term);
 
-    const selectedChunks = selectRelevantChunks(
-      allReferenceChunks,
-      `${topic.title} ${section.title} ${units.slice(0, 4).map((u) => u.text).join(' ')}`,
-      5,
-      7000
+    const sectionWordSum = units.reduce((sum, u) => sum + (u.wordCount || 0), 0);
+    const hasSubstantiveBody = job.sections.some(
+      (s) => s.kind !== 'front_matter' && s.kind !== 'header_footer'
     );
+    const needsReferenceExcerpts = hasSubstantiveBody && sectionWordSum > 40;
+
+    const selectedChunks = needsReferenceExcerpts
+      ? selectRelevantChunks(
+          allReferenceChunks,
+          `${topic.title} ${job.sections.map((s) => s.title).join(' ')} ${units.slice(0, 4).map((u) => u.text).join(' ')}`,
+          5,
+          7000
+        )
+      : [];
 
     const approvedEvidence = effectiveCards.filter((c) => c.included);
 
     try {
-      const unitBatches = buildRewriteBatches(units, 20, 12_000);
-      const batchWaveSize = pacingDelayMs === 0 ? Math.min(concurrency, 2) : 1;
+      const unitBatches = buildRewriteBatches(units, 35, 18_000);
+      const batchWaveSize = pacingDelayMs === 0 ? concurrency : 1;
       let totalUpdated = 0;
 
       for (let i = 0; i < unitBatches.length; i += batchWaveSize) {
@@ -787,8 +818,10 @@ export default function App() {
                 accuracyMode,
                 enableSearchGrounding,
                 rewriteMode,
-                sectionTitle: section.title,
-                sectionKind: section.kind,
+                sectionTitle: job.isMultiSection
+                  ? job.sections.map((s) => s.title).join(' | ').slice(0, 140)
+                  : primary.title,
+                sectionKind: primary.kind,
                 topic,
                 lockedEntities,
                 bannedTerms,
@@ -798,7 +831,7 @@ export default function App() {
                   isPrimary: c.isPrimary,
                   text: c.text,
                 })),
-                userDataNote: section.userDataNote,
+                userDataNote: primary.userDataNote,
                 units: batch,
               },
               signal
@@ -828,7 +861,7 @@ export default function App() {
         }
         if (noticeMsg && noticedModel) {
           setModel(noticedModel);
-          pushLog('info', 3, noticeMsg, sectionId);
+          pushLog('info', 3, noticeMsg, primary.id);
         }
         if (usedSearchFallback) {
           setSearchNotice(
@@ -840,7 +873,7 @@ export default function App() {
         }
       }
 
-      updateSectionStatus(sectionId, {
+      updateSectionsStatus(job.sectionIds, {
         status: 'done',
         lastUpdatedAt: new Date().toISOString(),
         lastError: undefined,
@@ -849,22 +882,53 @@ export default function App() {
       pushLog(
         'success',
         3,
-        `Updated "${section.title}" (${totalUpdated} text units).`,
-        sectionId
+        `Updated ${jobLabel} (${totalUpdated} text units).`,
+        primary.id
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        updateSectionStatus(sectionId, { status: 'pending' });
-        pushLog('warning', 3, `Paused at "${section.title}".`, sectionId);
+        updateSectionsStatus(job.sectionIds, { status: 'pending' });
+        pushLog('warning', 3, `Paused at ${jobLabel}.`, primary.id);
         return;
       }
       if (err instanceof ApiClientError && err.code === 'model_unavailable') {
         setHasModelUnavailableError(true);
       }
       const msg = err instanceof Error ? err.message : 'Section update failed.';
-      updateSectionStatus(sectionId, { status: 'error', lastError: msg });
-      pushLog('error', 3, `Failed "${section.title}": ${msg}`, sectionId);
+      updateSectionsStatus(job.sectionIds, { status: 'error', lastError: msg });
+      pushLog('error', 3, `Failed ${jobLabel}: ${msg}`, primary.id);
     }
+  };
+
+  const rewriteSingleSectionInternal = async (
+    sectionId: string,
+    signal?: AbortSignal,
+    rewriteMode: RewriteMode = 'rewrite',
+    overrides?: {
+      manifestOverride?: PreservationManifest | null;
+      evidenceCardsOverride?: EvidenceCard[];
+    }
+  ): Promise<void> => {
+    if (!template) return;
+    const section = template.sections.find((s) => s.id === sectionId);
+    if (!section) return;
+    const unitIdSet = new Set(section.unitIds);
+    const units = template.units.filter(
+      (u) => unitIdSet.has(u.id) && !u.locked && isLexicalUnit(u.text)
+    );
+    await rewriteJobInternal(
+      {
+        jobId: `single-${section.id}`,
+        sections: [section],
+        sectionIds: [section.id],
+        primarySection: section,
+        units,
+        isMultiSection: false,
+      },
+      signal,
+      rewriteMode,
+      overrides
+    );
   };
 
   const handleRunAllSections = async (overrides?: {
@@ -879,27 +943,41 @@ export default function App() {
     abortControllerRef.current = ac;
 
     const pending = template.sections.filter((s) => s.status !== 'done' && s.status !== 'skipped');
-    let completed = 0;
+    const jobs = packSectionsIntoRewriteJobs(pending, template.units, isLexicalUnit);
+    let completedSections = 0;
+    let nextIdx = 0;
 
     try {
-      for (let i = 0; i < pending.length; i += concurrency) {
-        if (ac.signal.aborted) break;
-        const wave = pending.slice(i, i + concurrency);
-        setProgressText(
-          `Writing ${wave.map((w) => w.title).join(' & ')} (${completed}/${pending.length})…`
-        );
-        await Promise.all(
-          wave.map((s) => rewriteSingleSectionInternal(s.id, ac.signal, 'rewrite', overrides))
-        );
-        completed += wave.length;
-        if (i + concurrency < pending.length && pacingDelayMs > 0 && !ac.signal.aborted) {
-          try {
-            await sleepMs(pacingDelayMs, ac.signal);
-          } catch {
-            break;
+      const workerCount = Math.max(1, Math.min(concurrency, jobs.length || 1));
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (!ac.signal.aborted) {
+            const idx = nextIdx++;
+            if (idx >= jobs.length) break;
+            const job = jobs[idx];
+            const activeLabel = job.isMultiSection
+              ? `${job.primarySection.title} (+${job.sections.length - 1})`
+              : job.primarySection.title;
+            setProgressText(
+              `Writing "${activeLabel}" (${completedSections}/${pending.length})…`
+            );
+            await rewriteJobInternal(job, ac.signal, 'rewrite', overrides);
+            completedSections += job.sectionIds.length;
+            setProgressText(
+              completedSections < pending.length
+                ? `Completed ${completedSections}/${pending.length} sections…`
+                : 'Finalizing sections…'
+            );
+            if (pacingDelayMs > 0 && nextIdx < jobs.length && !ac.signal.aborted) {
+              try {
+                await sleepMs(pacingDelayMs, ac.signal);
+              } catch {
+                break;
+              }
+            }
           }
-        }
-      }
+        })
+      );
       setProgressText('');
       if (!ac.signal.aborted) {
         pushLog('success', 3, 'Finished building all document sections.');
@@ -922,19 +1000,29 @@ export default function App() {
 
     try {
       let activeManifest = manifest;
-      if (!activeManifest) {
-        setPipelineStatusText('Step 1/3: Scanning locked names & old-topic terms…');
-        activeManifest = await handleGenerateManifest();
-        if (!activeManifest || ac.signal.aborted) return;
+      let activeCards = evidenceCards;
+
+      if (!activeManifest && activeCards.length === 0) {
+        setPipelineStatusText('Steps 1–2/3: Locking format & building Evidence Sheet in parallel…');
+        const [builtManifest, builtCards] = await Promise.all([
+          handleGenerateManifest(),
+          handleBuildGrounding(),
+        ]);
+        activeManifest = builtManifest;
+        if (builtCards) activeCards = builtCards;
+      } else {
+        if (!activeManifest) {
+          setPipelineStatusText('Step 1/3: Scanning locked names & old-topic terms…');
+          activeManifest = await handleGenerateManifest();
+        }
+        if (activeCards.length === 0 && !ac.signal.aborted) {
+          setPipelineStatusText('Step 2/3: Building verified Evidence Sheet…');
+          const builtCards = await handleBuildGrounding();
+          if (builtCards) activeCards = builtCards;
+        }
       }
 
-      let activeCards = evidenceCards;
-      if (activeCards.length === 0) {
-        setPipelineStatusText('Step 2/3: Building verified Evidence Sheet…');
-        const builtCards = await handleBuildGrounding();
-        if (ac.signal.aborted) return;
-        if (builtCards) activeCards = builtCards;
-      }
+      if (!activeManifest || ac.signal.aborted) return;
 
       setPipelineStatusText('Step 3/3: Rewriting document sections…');
       setActiveTab(3);
@@ -1393,8 +1481,8 @@ export default function App() {
           5,
           6500
         );
-        const batches = buildRewriteBatches(units, 20, 12_000);
-        const waveSize = pacingDelayMs === 0 ? Math.min(concurrency, 2) : 1;
+        const batches = buildRewriteBatches(units, 35, 18_000);
+        const waveSize = pacingDelayMs === 0 ? concurrency : 1;
         for (let i = 0; i < batches.length; i += waveSize) {
           const wave = batches.slice(i, i + waveSize);
           const waveResults = await Promise.all(

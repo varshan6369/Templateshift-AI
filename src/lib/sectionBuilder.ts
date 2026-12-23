@@ -134,7 +134,7 @@ export function buildSectionsFromUnits(units: TextUnit[]): TemplateSection[] {
         ABSTRACT_RE.test(trimmed) ||
         /^(appendix\s+[a-z0-9]|certificate|declaration|acknowledgement|acknowledgment)\b/i.test(trimmed));
 
-    const splitByChunkSize = currentUnits.length >= 28;
+    const splitByChunkSize = currentUnits.length >= 50;
 
     if ((isMajorHeading || looksLikeStandaloneHeading) && currentUnits.length > 0) {
       flush();
@@ -182,8 +182,8 @@ export function isLexicalUnit(text: string): boolean {
  */
 export function buildRewriteBatches<T extends { text: string }>(
   units: T[],
-  maxUnits = 20,
-  maxChars = 12_000
+  maxUnits = 35,
+  maxChars = 18_000
 ): T[][] {
   const batches: T[][] = [];
   let current: T[] = [];

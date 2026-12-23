@@ -17,7 +17,8 @@ export interface ApiOptions {
   enableSearchGrounding: boolean;
 }
 
-const DEFAULT_RETRY_DELAYS = [1200, 2600, 5000];
+const DEFAULT_RETRY_DELAYS = [800, 1800];
+const CLIENT_REQUEST_TIMEOUT_MS = 60_000;
 
 export class ApiClientError extends Error {
   status: number;
@@ -37,12 +38,23 @@ async function postJsonWithRetry<T>(
   let lastError: Error | null = null;
 
   for (let attempt = 0; attempt <= DEFAULT_RETRY_DELAYS.length; attempt++) {
+    const attemptController = new AbortController();
+    const timeoutId = setTimeout(() => attemptController.abort(new Error('Request timed out')), CLIENT_REQUEST_TIMEOUT_MS);
+    const onCallerAbort = () => attemptController.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) {
+        clearTimeout(timeoutId);
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+
     try {
       const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-        signal,
+        signal: attemptController.signal,
       });
 
       const data = await response.json().catch(() => ({}));
@@ -76,16 +88,24 @@ async function postJsonWithRetry<T>(
 
       throw new ApiClientError(errorMessage, response.status, errorCode);
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       if (err instanceof ApiClientError) {
         if (err.code || err.status < 500) throw err;
       }
-      lastError = err instanceof Error ? err : new Error(String(err));
-      if (attempt < DEFAULT_RETRY_DELAYS.length && /network|fetch|timeout/i.test(lastError.message)) {
+      const isTimeoutAbort = err instanceof DOMException && err.name === 'AbortError' && !signal?.aborted;
+      lastError = isTimeoutAbort
+        ? new Error('Server request timed out after 60s')
+        : err instanceof Error
+        ? err
+        : new Error(String(err));
+      if (attempt < DEFAULT_RETRY_DELAYS.length && (isTimeoutAbort || /network|fetch|timeout/i.test(lastError.message))) {
         await new Promise((r) => setTimeout(r, DEFAULT_RETRY_DELAYS[attempt]));
         continue;
       }
       throw lastError;
+    } finally {
+      clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onCallerAbort);
     }
   }
 

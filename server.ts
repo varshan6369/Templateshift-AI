@@ -13,6 +13,11 @@ import {
   validateRewritePayload,
   type SlidingWindowRateLimiter,
 } from './src/lib/serverGuards.ts';
+import {
+  evaluateUnitCandidate,
+  findBatchUnitRepairTargets,
+  selectRelevantPromptContext,
+} from './src/lib/rewriteOptimization.ts';
 
 // Also support .env.local for local setups without overriding existing env vars
 dotenv.config({ path: '.env.local' });
@@ -58,7 +63,7 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
 });
 
 const geminiModelCheckLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
-const geminiWriteLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 120 });
+const geminiWriteLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 180 });
 const citationLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 45 });
 
 const pruneTimer = setInterval(() => {
@@ -148,7 +153,7 @@ function isKeyAuthOrQuotaError(err: unknown): boolean {
 
 function isFailoverEligibleError(err: unknown): boolean {
   const msg = getErrorMessage(err);
-  return /429|RESOURCE_EXHAUSTED|quota|rate.?limit|503|UNAVAILABLE|high demand|overloaded|404|NOT_FOUND|not found|deprecated|no longer available/i.test(
+  return /429|RESOURCE_EXHAUSTED|quota|rate.?limit|503|UNAVAILABLE|high demand|overloaded|404|NOT_FOUND|not found|deprecated|no longer available|timeout|timed out/i.test(
     msg
   );
 }
@@ -248,9 +253,24 @@ async function runSingleClientWithModelFailover(
       delete baseBody.tools;
     }
 
+    const callWithTimeout = <T,>(promise: Promise<T>, ms = 45_000): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Gemini upstream timeout after ${ms / 1000}s`)), ms);
+        promise.then(
+          (val) => {
+            clearTimeout(timer);
+            resolve(val);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          }
+        );
+      });
+
     const bodyWithStore = { store: false, ...baseBody };
     try {
-      const interaction = await ai.interactions.create(bodyWithStore);
+      const interaction = await callWithTimeout(ai.interactions.create(bodyWithStore));
       if (modelFallbackUsed) {
         const idx = FAILOVER_WRITING_MODELS.indexOf(candidateModel as (typeof FAILOVER_WRITING_MODELS)[number]);
         if (idx >= 0) rotationCursor = idx;
@@ -278,7 +298,7 @@ async function runSingleClientWithModelFailover(
         const withoutSearch = { ...bodyWithStore };
         delete withoutSearch.tools;
         try {
-          const interaction = await ai.interactions.create(withoutSearch);
+          const interaction = await callWithTimeout(ai.interactions.create(withoutSearch));
           return {
             interaction,
             modelUsed: candidateModel,
@@ -363,13 +383,13 @@ function getSafeModel(raw: unknown): string {
 
 function getThinkingConfig(model: string, accuracyMode: unknown): { thinking_level: 'minimal' | 'low' | 'medium' | 'high' } {
   const high = accuracyMode === 'high_precision';
-  if (/flash-lite/i.test(model)) {
-    return { thinking_level: high ? 'medium' : 'minimal' };
-  }
   if (/gemini-4-argon|gemini-4-carbon/i.test(model)) {
     return { thinking_level: high ? 'high' : 'low' };
   }
-  return { thinking_level: high ? 'medium' : 'low' };
+  if (/flash-lite/i.test(model)) {
+    return { thinking_level: high ? 'medium' : 'minimal' };
+  }
+  return { thinking_level: high ? 'medium' : 'minimal' };
 }
 
 function getConfiguredApiKeys(): string[] {
@@ -785,7 +805,8 @@ app.post('/api/gemini/grounding-summary', async (req: Request, res: Response) =>
       .filter(Boolean)
       .join('\n\n');
 
-    const useSearch = Boolean(enableSearchGrounding);
+    // Reserve slow live web search for no-reference extraction or explicit "Search More Sources"
+    const useSearch = Boolean(enableSearchGrounding) && (!hasRefs || Boolean(searchMore));
     const tools = useSearch ? [{ type: 'google_search' as const }] : undefined;
 
     const { interaction, modelUsed, searchFallbackUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
@@ -983,9 +1004,21 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
       ? evidenceCards.filter((c: any) => c.included)
       : [];
 
+    const {
+      relevantLockedEntities,
+      relevantBannedTerms,
+      relevantEvidenceCards,
+    } = selectRelevantPromptContext({
+      units,
+      lockedEntities,
+      bannedTerms,
+      evidenceCards: approvedEvidence,
+      sectionKind,
+    });
+
     const evidenceText =
-      approvedEvidence.length > 0
-        ? approvedEvidence
+      relevantEvidenceCards.length > 0
+        ? relevantEvidenceCards
             .map(
               (c: any, idx: number) =>
                 `[${idx + 1}] ${c.keyFact}${c.sampleOrStat ? ` | Stat: ${c.sampleOrStat}` : ''} | ${c.authorYear} (${c.journalOrSource}) | Citation: ${c.citationText}`
@@ -1010,10 +1043,10 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
       `Section title: "${String(sectionTitle || '')}" (kind: ${String(sectionKind || 'general')}).`,
       ``,
       `LOCKED ENTITIES (MUST stay 100% VERBATIM — never rename, translate, or omit):`,
-      JSON.stringify(lockedEntities || []),
+      JSON.stringify(relevantLockedEntities),
       ``,
       `BANNED OLD-TOPIC TERMS (MUST be completely purged — zero occurrences allowed):`,
-      JSON.stringify(bannedTerms || []),
+      JSON.stringify(relevantBannedTerms),
       ``,
       `APPROVED EVIDENCE SHEET (use ONLY these verified statistics & citations consistently across all chapters; mark missing local statistics as "[Verify local figure]"):`,
       evidenceText,
@@ -1091,12 +1124,125 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
       }
     }
 
+    // Zero-overhead server-side precision check: triggers ONE micro-repair pass ONLY for units
+    // that dropped a locked entity, leaked a banned term, lost script, or fabricated figures/citations.
+    let autoRepairedCount = 0;
+    const repairCheck = findBatchUnitRepairTargets({
+      units,
+      replacements,
+      lockedEntities,
+      bannedTerms,
+      evidenceCards: approvedEvidence,
+      referenceExcerpts,
+      userDataNote,
+      sectionKind,
+      rewriteMode,
+    });
+
+    if (repairCheck.targets.length > 0) {
+      try {
+        const repairPrompt = [
+          `FIX ONLY these ${repairCheck.targets.length} unit(s) for NEW topic: "${String(topic?.title || '')}".`,
+          `Preserve original meaning & target word count (±10%), keep every locked name verbatim, purge all banned old-topic terms, and use ONLY approved evidence figures/citations (or "[Verify local figure]").`,
+          `APPROVED EVIDENCE SHEET:\n${evidenceText}`,
+          `UNITS WITH ISSUES:\n${JSON.stringify(repairCheck.targets)}`,
+          `Return valid JSON: { "replacements": [ { "id": "<unitId>", "text": "<corrected text>" } ] }.`,
+        ].join('\n\n');
+
+        const activeModel = modelUsed || model;
+        const repairRun = await runInteractionWithFailover(clients, {
+          model: activeModel,
+          input: repairPrompt,
+          generation_config: getThinkingConfig(activeModel, 'balanced'),
+          system_instruction: systemInstruction,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                replacements: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      id: { type: 'string' },
+                      text: { type: 'string' },
+                    },
+                    required: ['id', 'text'],
+                  },
+                },
+              },
+              required: ['replacements'],
+            },
+          },
+          store: false,
+        });
+
+        const repairedParsed = parseJsonSafe<{ replacements: Array<{ id: string; text: string }> }>(
+          repairRun.interaction.output_text
+        );
+        const unitById = new Map(units.map((u) => [u.id, u]));
+        const refFiles = (referenceExcerpts || []).map((r, i) => ({
+          id: `ref-${i}`,
+          name: r.fileName,
+          format: 'txt' as const,
+          sizeBytes: r.text.length,
+          wordCount: 0,
+          pageCount: 1,
+          text: r.text,
+          isPrimaryCitationSource: r.isPrimary,
+          extractedAt: '',
+        }));
+        const lockedObjs = lockedEntities.map((value, i) => ({
+          id: `le-${i}`,
+          value,
+          category: 'institution' as const,
+          locked: true,
+        }));
+        const cardObjs = approvedEvidence.map((c: any, i: number) => ({
+          id: String(c.id || `ev-${i}`),
+          keyFact: String(c.keyFact || ''),
+          sampleOrStat: c.sampleOrStat ? String(c.sampleOrStat) : undefined,
+          authorYear: String(c.authorYear || ''),
+          journalOrSource: String(c.journalOrSource || ''),
+          citationText: String(c.citationText || ''),
+          sourceType: 'web_search' as const,
+          included: c.included !== false,
+          verified: Boolean(c.verified),
+        }));
+
+        for (const item of repairedParsed.replacements || []) {
+          if (!item || typeof item.id !== 'string' || typeof item.text !== 'string') continue;
+          const origUnit = unitById.get(item.id);
+          if (!origUnit) continue;
+          const prevScore = repairCheck.scoreByUnitId[item.id] ?? 0;
+          const nextEval = evaluateUnitCandidate(origUnit, item.text, {
+            lockedEntities: lockedObjs,
+            bannedTerms,
+            evidenceCards: cardObjs,
+            references: refFiles,
+            userDataNote,
+            sectionKind,
+            rewriteMode,
+          });
+          if (nextEval.violationCount < prevScore) {
+            replacements[item.id] = item.text;
+            autoRepairedCount += 1;
+          }
+        }
+      } catch {
+        // Optional precision micro-repair failed gracefully; keep primary replacements
+      }
+    }
+
     res.json({
       replacements,
       webSources: extractUrlCitations(interaction),
       searchFallbackUsed,
       modelUsed,
       fallbackNotice,
+      autoRepairedCount,
     });
   } catch (err) {
     sendApiError(res, err);

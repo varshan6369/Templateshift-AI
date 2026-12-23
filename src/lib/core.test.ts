@@ -13,6 +13,11 @@ import { verifyDocumentPrecision, verifyUnitPrecision } from './precisionVerifie
 import { auditDocument, chunkReferenceFiles, selectRelevantChunks } from './audit';
 import { buildRewriteBatches, buildSectionsFromUnits, isLexicalUnit } from './sectionBuilder';
 import {
+  findBatchUnitRepairTargets,
+  packSectionsIntoRewriteJobs,
+  selectRelevantPromptContext,
+} from './rewriteOptimization';
+import {
   classifyVisualAsset,
   pickClosestAspectRatio,
   sanitizeSvgMarkup,
@@ -1725,6 +1730,7 @@ test('isLexicalUnit and buildRewriteBatches skip numeric cells and respect unit 
   assert.equal(isLexicalUnit('கிட்டப்பார்வை'), true);
 
   const shortUnits = Array.from({ length: 25 }, (_, i) => ({ id: `u${i}`, text: 'Short text unit' }));
+  assert.equal(buildRewriteBatches(shortUnits).length, 1);
   const packedShort = buildRewriteBatches(shortUnits, 20, 12_000);
   assert.equal(packedShort.length, 2);
   assert.equal(packedShort[0].length, 20);
@@ -1798,6 +1804,140 @@ test('BUILT_IN_UNIVERSITY_MANIFESTS includes Anna Univ, SRM/VIT, and Medical INC
   assert.ok(ids.has('builtin-anna-univ'));
   assert.ok(ids.has('builtin-srm-vit'));
   assert.ok(ids.has('builtin-medical-mgr-inc'));
+});
+
+test('selectRelevantPromptContext trims bloat while keeping matched entities, banned terms, and top evidence', () => {
+  const units = [
+    {
+      id: 'u1',
+      text: 'This chapter evaluates pediatric myopia screening at Anna University Clinics across 25 academic programs and clinics.',
+      wordCount: 16,
+    },
+  ];
+  const lockedEntities = [
+    'Anna University',
+    ...Array.from({ length: 24 }, (_, i) => `Unrelated Institute ${i + 1}`),
+  ];
+  const bannedTerms = [
+    ...Array.from({ length: 20 }, (_, i) => `unrelated_kw_${i + 1}`),
+    'myopia',
+  ];
+  const evidenceCards = Array.from({ length: 12 }, (_, i) => ({
+    id: `ev-${i}`,
+    keyFact: i === 10 ? 'Ergonomic seating and myopia screening outcomes in clinics' : `Unrelated study ${i}`,
+    sampleOrStat: '34%',
+    authorYear: `Author${i}, 2024`,
+    journalOrSource: 'Journal',
+    citationText: `Author${i} (2024)`,
+    included: true,
+    verified: i === 10,
+  }));
+
+  const pruned = selectRelevantPromptContext({
+    units: [
+      {
+        id: 'u1',
+        text: 'This detailed background paragraph reviews pediatric myopia screening at Anna University Clinics across multiple departments and clinical settings today.',
+        wordCount: 21,
+      },
+    ],
+    lockedEntities,
+    bannedTerms,
+    evidenceCards,
+    sectionKind: 'chapter',
+  });
+
+  assert.ok(pruned.relevantLockedEntities.includes('Anna University'));
+  assert.ok(pruned.relevantLockedEntities.length <= 16);
+  assert.ok(pruned.relevantBannedTerms.includes('myopia'));
+  assert.ok(pruned.relevantBannedTerms.length <= 20);
+  assert.equal(pruned.relevantEvidenceCards.length, 8);
+  assert.equal(pruned.relevantEvidenceCards[0].id, 'ev-10');
+
+  const frontMatter = selectRelevantPromptContext({
+    units,
+    lockedEntities,
+    bannedTerms,
+    evidenceCards,
+    sectionKind: 'front_matter',
+  });
+  assert.equal(frontMatter.relevantEvidenceCards.length, 0);
+});
+
+test('findBatchUnitRepairTargets flags dropped entities, leaked terms, and ungrounded stats only on failing units', () => {
+  const units = [
+    {
+      id: 'u-good',
+      kind: 'paragraph',
+      wordCount: 10,
+      text: 'St. Xavier College surveyed adolescents on digital eye strain.',
+    },
+    {
+      id: 'u-bad',
+      kind: 'paragraph',
+      wordCount: 10,
+      text: 'Anna University analyzed myopia prevalence among high school students.',
+    },
+  ];
+  const replacements = {
+    'u-good': 'St. Xavier College examined ergonomics and neck pain among adults.',
+    'u-bad': 'A campus clinic reduced myopia discomfort by 87% across groups (Fake, 2025).',
+  };
+
+  const res = findBatchUnitRepairTargets({
+    units,
+    replacements,
+    lockedEntities: ['St. Xavier College', 'Anna University'],
+    bannedTerms: ['myopia'],
+    evidenceCards: [],
+    sectionKind: 'chapter',
+    rewriteMode: 'rewrite',
+  });
+
+  assert.equal(res.scoreByUnitId['u-good'], 0);
+  assert.equal(res.targets.length, 1);
+  assert.equal(res.targets[0].id, 'u-bad');
+  assert.ok(res.targets[0].issues.some((s) => s.includes('Anna University')));
+  assert.ok(res.targets[0].issues.some((s) => s.includes('myopia')));
+  assert.ok(res.targets[0].issues.some((s) => s.includes('87%')));
+});
+
+test('packSectionsIntoRewriteJobs merges compact editable sections while isolating locked, primary, and large chapters', () => {
+  const makeUnit = (id: string, sectionId: string) => ({
+    id,
+    sourceFile: 'word/document.xml',
+    pageNumber: 1,
+    sectionId,
+    kind: 'paragraph' as const,
+    text: 'Sample academic body paragraph explaining study background and setting.',
+    wordCount: 9,
+  });
+
+  const s1Units = [makeUnit('u1', 's1'), makeUnit('u2', 's1')];
+  const s2Units = [makeUnit('u3', 's2'), makeUnit('u4', 's2'), makeUnit('u5', 's2')];
+  const sLockUnits = [makeUnit('u6', 's-lock')];
+  const sPrimUnits = [makeUnit('u7', 's-prim')];
+  const sBigUnits = Array.from({ length: 18 }, (_, i) => makeUnit(`ub-${i}`, 's-big'));
+
+  const jobs = packSectionsIntoRewriteJobs(
+    [
+      { id: 's1', title: 'Abstract', kind: 'abstract', pageStart: 1, pageEnd: 1, unitIds: s1Units.map((u) => u.id), wordCount: 18, status: 'pending' },
+      { id: 's2', title: 'Need for Study', kind: 'general', pageStart: 2, pageEnd: 2, unitIds: s2Units.map((u) => u.id), wordCount: 27, status: 'pending' },
+      { id: 's-lock', title: 'Ethics Certificate', kind: 'certificate_or_approval', pageStart: 3, pageEnd: 3, unitIds: ['u6'], wordCount: 9, sensitive: true, sensitiveAction: 'keep_original', keepOriginalUnchanged: true, status: 'pending' },
+      { id: 's-prim', title: 'Results', kind: 'results_primary_data', pageStart: 4, pageEnd: 4, unitIds: ['u7'], wordCount: 9, sensitive: true, sensitiveAction: 'replace_placeholder', status: 'pending' },
+      { id: 's-big', title: 'Literature Review', kind: 'chapter', pageStart: 5, pageEnd: 12, unitIds: sBigUnits.map((u) => u.id), wordCount: 162, status: 'pending' },
+    ],
+    [...s1Units, ...s2Units, ...sLockUnits, ...sPrimUnits, ...sBigUnits],
+    isLexicalUnit
+  );
+
+  assert.equal(jobs.length, 4);
+  assert.equal(jobs[0].isMultiSection, true);
+  assert.deepEqual(jobs[0].sectionIds, ['s1', 's2']);
+  assert.equal(jobs[0].units.length, 5);
+  assert.deepEqual(jobs[1].sectionIds, ['s-lock']);
+  assert.deepEqual(jobs[2].sectionIds, ['s-prim']);
+  assert.deepEqual(jobs[3].sectionIds, ['s-big']);
 });
 
 

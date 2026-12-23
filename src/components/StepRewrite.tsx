@@ -139,9 +139,9 @@ export const StepRewrite: React.FC<StepRewriteProps> = ({
               className="px-2 py-1.5 bg-white border border-slate-300 rounded-md text-xs font-medium text-slate-800"
             >
               <option value={1}>1× (Safest)</option>
-              <option value={2}>2× (Fast Default)</option>
-              <option value={3}>3× (Faster)</option>
-              <option value={4}>4× (Turbo)</option>
+              <option value={2}>2× (Balanced)</option>
+              <option value={3}>3× (Fast)</option>
+              <option value={4}>4× (Turbo Default)</option>
             </select>
           </div>
 
