@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TopBar, type NavTab } from './components/TopBar';
+import { LandingView } from './components/LandingView';
 import { ConnectAIDrawer } from './components/ConnectAIDrawer';
 import { ProjectsDrawer } from './components/ProjectsDrawer';
 import { ManifestLibraryDrawer } from './components/ManifestLibraryDrawer';
@@ -50,6 +51,7 @@ import {
   sanitizeCsvOrFilename,
   selectRelevantChunks,
 } from './lib/audit';
+import { verifyDocumentPrecision } from './lib/precisionVerifier';
 import {
   ApiClientError,
   buildGroundingSummaryApi,
@@ -178,6 +180,9 @@ export default function App() {
   }
   const restored = initialDraftRef.current;
 
+  const [showLanding, setShowLanding] = useState<boolean>(
+    () => !restored?.template && !restored?.topic?.title
+  );
   const [activeTab, setActiveTab] = useState<NavTab>(() => {
     if (!restored?.template) return 'inputs';
     return restored.activeTab || 1;
@@ -403,6 +408,12 @@ export default function App() {
     return auditDocument(template, manifest, rewrittenTexts, evidenceCards);
   }, [template, manifest, rewrittenTexts, evidenceCards]);
 
+  // Compute zero-latency per-paragraph precision verification live
+  const precisionSummary = useMemo(() => {
+    if (!template) return null;
+    return verifyDocumentPrecision(template, manifest, rewrittenTexts, evidenceCards, references);
+  }, [template, manifest, rewrittenTexts, evidenceCards, references]);
+
   useEffect(() => {
     if (template && template.sections.length > 0 && !selectedSectionId) {
       setSelectedSectionId(template.sections[0].id);
@@ -509,6 +520,8 @@ export default function App() {
       setGrounding(null);
       setRewrittenTexts({});
       setSelectedSectionId(sampleTpl.sections[0]?.id ?? null);
+      setShowLanding(false);
+      setActiveTab('inputs');
       pushLog('info', 1, 'Loaded sample thesis .docx template and reference evidence summary.');
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Could not build sample template.');
@@ -1042,6 +1055,7 @@ export default function App() {
       }
       applySessionPayload(parsed);
       setActiveProjectId(null);
+      setShowLanding(false);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Could not load session file.');
     }
@@ -1075,6 +1089,7 @@ export default function App() {
       applySessionPayload(loaded);
       setActiveProjectId(id);
       setProjectsOpen(false);
+      setShowLanding(false);
       setSessionNotice('Opened project from your local library.');
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Could not open saved project.');
@@ -1127,6 +1142,62 @@ export default function App() {
     if (res.text && res.text.trim().length > 0) {
       setRewrittenTexts((prev) => ({ ...prev, [unit.id]: res.text }));
       pushLog('success', 4, `Paraphrased flagged unit ${unit.id} to reduce source overlap.`, unit.sectionId);
+    }
+  };
+
+  const handleRewriteSingleUnit = async (unitId: string) => {
+    if (!template) return;
+    const unit = template.units.find((u) => u.id === unitId);
+    if (!unit || unit.locked) return;
+    const section = template.sections.find((s) => s.id === unit.sectionId);
+    if (!section) return;
+
+    const lockedEntities = (manifest?.lockedEntities ?? [])
+      .filter((e) => e.locked)
+      .map((e) => e.value);
+    const bannedTerms = (manifest?.bannedTerms ?? [])
+      .filter((b) => b.active)
+      .map((b) => b.term);
+    const allChunks = chunkReferenceFiles(references);
+    const selectedChunks = selectRelevantChunks(
+      allChunks,
+      `${topic.title} ${section.title} ${unit.text}`,
+      4,
+      5000
+    );
+
+    const res = await rewriteSectionUnitsApi({
+      model,
+      accuracyMode,
+      enableSearchGrounding,
+      rewriteMode: 'rewrite',
+      sectionTitle: section.title,
+      sectionKind: section.kind,
+      topic,
+      lockedEntities,
+      bannedTerms,
+      evidenceCards: evidenceCards.filter((c) => c.included),
+      referenceExcerpts: selectedChunks.map((c) => ({
+        fileName: c.fileName,
+        isPrimary: c.isPrimary,
+        text: c.text,
+      })),
+      userDataNote: section.userDataNote,
+      units: [
+        {
+          id: unit.id,
+          kind: unit.kind,
+          wordCount: unit.wordCount,
+          scriptHint: unit.scriptHint,
+          text: unit.text,
+        },
+      ],
+    });
+
+    const next = res.replacements[unit.id];
+    if (typeof next === 'string' && next.trim().length > 0) {
+      setRewrittenTexts((prev) => ({ ...prev, [unit.id]: next }));
+      pushLog('success', 4, `Rewrote unit ${unit.id} with strict ±10% precision rules.`, unit.sectionId);
     }
   };
 
@@ -1720,6 +1791,22 @@ export default function App() {
     }
   };
 
+  if (showLanding) {
+    return (
+      <LandingView
+        onStartWorkspace={() => setShowLanding(false)}
+        onTrySample={() => {
+          void handleLoadSampleWorkspace();
+        }}
+        hasActiveDraft={Boolean(template || topic.title.trim())}
+        onResumeDraft={
+          template || topic.title.trim() ? () => setShowLanding(false) : undefined
+        }
+        isLoadingSample={isLoadingTemplate}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       <TopBar
@@ -1741,6 +1828,7 @@ export default function App() {
           setActiveProjectId(null);
           handleNewSession();
         }}
+        onGoHome={() => setShowLanding(true)}
         hasTemplate={Boolean(template)}
       />
 
@@ -1847,6 +1935,8 @@ export default function App() {
             isLoadingTemplate={isLoadingTemplate}
             isLoadingRefs={isLoadingRefs}
             onProceedToManifest={() => setActiveTab(1)}
+            onDeleteSession={handleNewSession}
+            hasActiveDraft={Boolean(template || references.length > 0 || topic.title.trim())}
             errorMessage={errorBanner}
           />
         )}
@@ -1914,6 +2004,7 @@ export default function App() {
             }
             onOpenBatchQueue={() => setBatchOpen(true)}
             batchQueueCount={batchJobs.length}
+            precisionSummary={precisionSummary}
             onNext={() => setActiveTab(4)}
           />
         )}
@@ -1935,6 +2026,12 @@ export default function App() {
             onChangeExternalSimilarityReport={setExternalSimilarityReport}
             onLockAllSensitiveSections={handleLockAllSensitiveSections}
             onParaphraseUnit={handleParaphraseUnit}
+            onRewriteSingleUnit={handleRewriteSingleUnit}
+            onUseRealDataForSection={(sectionId) => {
+              setSelectedSectionId(sectionId);
+              setActiveTab(3);
+            }}
+            precisionSummary={precisionSummary}
             onRenumberCitations={handleRenumberCitations}
             selectedSectionId={selectedSectionId}
             focusedUnitId={focusedUnitId}

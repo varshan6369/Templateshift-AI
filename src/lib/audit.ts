@@ -15,11 +15,10 @@ function escapeRegex(value: string): string {
 }
 
 function buildTermRegex(term: string): RegExp {
-  const escaped = escapeRegex(term.trim());
-  const startsWord = /^[A-Za-z0-9]/.test(term);
-  const endsWord = /[A-Za-z0-9]$/.test(term);
-  const prefix = startsWord ? '\\b' : '';
-  const suffix = endsWord ? '\\b' : '';
+  const trimmed = term.trim();
+  const escaped = escapeRegex(trimmed);
+  const prefix = /^[A-Za-z0-9]/.test(trimmed) ? '\\b' : '';
+  const suffix = /[A-Za-z0-9]$/.test(trimmed) ? '\\b' : '';
   return new RegExp(`${prefix}${escaped}${suffix}`, 'gi');
 }
 

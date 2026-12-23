@@ -8,7 +8,8 @@ import {
   patchWordXmlInPlace,
   unescapeXmlText,
 } from './docxXml';
-import { computeWordDiff } from './diff';
+import { annotateDiffText, computeWordDiff } from './diff';
+import { verifyDocumentPrecision, verifyUnitPrecision } from './precisionVerifier';
 import { auditDocument, chunkReferenceFiles, selectRelevantChunks } from './audit';
 import { buildSectionsFromUnits } from './sectionBuilder';
 import {
@@ -49,7 +50,15 @@ import {
   classifySimilarityThreshold,
   parseExternalSimilarityReportText,
 } from './externalSimilarity';
-import { createSampleTestPackZipBlob } from './sampleTemplate';
+import { exportLosslessDocxBlob, parseDocxArrayBuffer } from './docxEngine';
+import {
+  createRateLimiter,
+  validateFixLeakagePayload,
+  validateGroundingPayload,
+  validateManifestPayload,
+  validateParaphrasePayload,
+  validateRewritePayload,
+} from './serverGuards';
 import type { EvidenceCard, PreservationManifest, ReferenceFile, TemplateDocument } from '../types/workspace';
 
 test('escapeXmlText and unescapeXmlText round-trip XML special chars', () => {
@@ -1219,21 +1228,495 @@ test('parseExternalSimilarityReportText parses Turnitin and Copyleaks summaries 
   assert.ok(html.includes('&lt;script&gt;alert(9)&lt;/script&gt;Journal A'));
 });
 
-test('createSampleTestPackZipBlob generates a zip with DOCX template, research paper, and sample similarity reports', async () => {
-  const blob = await createSampleTestPackZipBlob();
-  const buf = await blob.arrayBuffer();
-  const zip = await JSZip.loadAsync(buf);
-  assert.ok(zip.file('1_Old_Thesis_Template.docx'));
-  assert.ok(zip.file('2_Research_Paper_Ergonomics.txt'));
-  assert.ok(zip.file('3_Turnitin_Sample_Report.txt'));
-  assert.ok(zip.file('4_Copyleaks_Sample_Report.txt'));
-  assert.ok(zip.file('0_README_How_To_Test.txt'));
+test('exportLosslessDocxBlob round-trips rewritten text, locked sections, byte-identical media/styles, scrubbed metadata, bibliography, and AI disclosure', async () => {
+  const mediaBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 7, 14, 21, 28, 35]);
+  const stylesXml =
+    '<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="ThesisBody"/></w:styles>';
+  const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Institutional Ethics Committee Approval Certificate</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Approved by Dr. Kavitha Rao for original archival protocol.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter 1: Introduction</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Old baseline paragraph discussing pediatric myopia.</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+  </w:body>
+</w:document>`;
+  const coreXml =
+    '<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties><dc:creator>Hidden Previous Author</dc:creator><dc:title>Secret Old Thesis</dc:title></cp:coreProperties>';
 
-  const docxBuf = await zip.file('1_Old_Thesis_Template.docx')!.async('arraybuffer');
-  const innerZip = await JSZip.loadAsync(docxBuf);
-  assert.ok(innerZip.file('word/document.xml'));
-  assert.ok(innerZip.file('docProps/core.xml'));
+  const zip = new JSZip();
+  zip.file('word/media/college_emblem.png', mediaBytes);
+  zip.file('word/styles.xml', stylesXml);
+  zip.file('word/document.xml', docXml);
+  zip.file('docProps/core.xml', coreXml);
+
+  const rawBuf = await zip.generateAsync({ type: 'arraybuffer' });
+  const parsedTpl = await parseDocxArrayBuffer(rawBuf, 'thesis_template.docx');
+
+  assert.equal(parsedTpl.metadataScrub?.scrubbed, true);
+  assert.ok(parsedTpl.units.length >= 4);
+
+  const introUnit = parsedTpl.units.find((u) => u.text.includes('pediatric myopia'));
+  const ethicsUnit = parsedTpl.units.find((u) => u.text.includes('Dr. Kavitha Rao'));
+  assert.ok(introUnit);
+  assert.ok(ethicsUnit);
+
+  const cards: EvidenceCard[] = [
+    {
+      id: 'ev-rt-1',
+      keyFact: 'Ergonomic seating cuts cervical strain by 32%',
+      authorYear: 'Nair et al., 2025',
+      journalOrSource: 'Occupational Health Journal',
+      citationText: 'Nair, A. (2025). Ergonomic seating cuts cervical strain. Occupational Health Journal.',
+      doi: '10.1000/ohj.2025',
+      sourceType: 'crossref',
+      verificationStatus: 'crossref_verified',
+      included: true,
+      verified: true,
+    },
+  ];
+  const bib = buildFormattedBibliography(cards, 'APA');
+  const disclosure = buildAiDisclosureAppendix(
+    parsedTpl,
+    null,
+    cards,
+    { title: 'Workplace Ergonomics Study', notes: '', citationStyle: 'APA' },
+    { [introUnit.id]: 'Updated paragraph evaluating workplace ergonomics and posture breaks.' }
+  );
+
+  const exportedBlob = await exportLosslessDocxBlob(
+    parsedTpl,
+    {
+      [introUnit.id]: 'Updated paragraph evaluating workplace ergonomics and posture breaks.',
+      // Attempt to overwrite locked ethics unit — exporter respects unit.locked
+      [ethicsUnit.id]: 'SHOULD NOT REPLACE LOCKED CERTIFICATE',
+    },
+    { replaceHeaderFooter: true, bibliography: bib, aiDisclosure: disclosure }
+  );
+
+  const exportedBuf = await exportedBlob.arrayBuffer();
+  const outZip = await JSZip.loadAsync(exportedBuf);
+
+  assert.deepEqual(await outZip.file('word/media/college_emblem.png')!.async('uint8array'), mediaBytes);
+  assert.equal(await outZip.file('word/styles.xml')!.async('string'), stylesXml);
+
+  const outCore = await outZip.file('docProps/core.xml')!.async('string');
+  assert.ok(!outCore.includes('Hidden Previous Author'));
+  assert.ok(!outCore.includes('Secret Old Thesis'));
+
+  const outDoc = await outZip.file('word/document.xml')!.async('string');
+  assert.ok(outDoc.includes('Updated paragraph evaluating workplace ergonomics and posture breaks.'));
+  assert.ok(!outDoc.includes('pediatric myopia'));
+  assert.ok(outDoc.includes('Approved by Dr. Kavitha Rao for original archival protocol.'));
+  assert.ok(!outDoc.includes('SHOULD NOT REPLACE LOCKED CERTIFICATE'));
+
+  const bibIdx = outDoc.indexOf('References (APA)');
+  const discIdx = outDoc.indexOf('Appendix: Statement of AI Assistance');
+  const sectIdx = outDoc.indexOf('<w:sectPr>');
+  assert.ok(bibIdx > -1);
+  assert.ok(discIdx > bibIdx);
+  assert.ok(sectIdx > discIdx);
 });
+
+test('auditDocument handles regex metacharacters, padded terms, case-insensitivity, and word boundaries', () => {
+  const xmlUnits = parseWordXmlPart(
+    `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+      <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter 1: Analysis</w:t></w:r></w:p>
+      <w:p><w:r><w:t>Cases include MYOPIA and C++ and (p&lt;0.05) appeared verbatim.</w:t></w:r></w:p>
+      <w:p><w:r><w:t>Decoys only: hypermyopia and myopias should never trigger.</w:t></w:r></w:p>
+    </w:body></w:document>`,
+    'word/document.xml',
+    'document',
+    'doc'
+  );
+  const sections = buildSectionsFromUnits(xmlUnits.units);
+  const tpl: TemplateDocument = {
+    id: 't-regex',
+    fileName: 'regex.docx',
+    format: 'docx',
+    fileSizeBytes: 120,
+    pageCount: 1,
+    units: xmlUnits.units,
+    sections,
+    tables: [],
+    assets: [],
+    quickDetectedNames: [],
+    headerPreview: [],
+    footerPreview: [],
+    uploadedAt: new Date().toISOString(),
+  };
+  const manifest: PreservationManifest = {
+    oldTopicSummary: 'Edge case terms',
+    bannedTerms: [
+      { id: 'b1', term: '  myopia  ', category: 'keyword', active: true },
+      { id: 'b2', term: 'C++', category: 'keyword', active: true },
+      { id: 'b3', term: '(p<0.05)', category: 'keyword', active: true },
+    ],
+    lockedEntities: [],
+    placeholdersNeeded: [],
+    keepExactNamesLocked: true,
+    generatedAt: new Date().toISOString(),
+    sourceModel: 'test',
+  };
+
+  const result = auditDocument(tpl, manifest, {}, []);
+  const myopiaHits = result.leakages.filter((l) => l.term.trim() === 'myopia');
+  const cppHits = result.leakages.filter((l) => l.term === 'C++');
+  const pvalHits = result.leakages.filter((l) => l.term === '(p<0.05)');
+
+  assert.equal(myopiaHits.length, 1); // matches MYOPIA unit only; ignores hypermyopia & myopias unit
+  assert.ok(myopiaHits[0].snippet.includes('MYOPIA'));
+  assert.equal(cppHits.length, 1);
+  assert.equal(pvalHits.length, 1);
+});
+
+test('serverGuards sliding-window rate limiter and payload validators enforce limits cleanly', () => {
+  const limiter = createRateLimiter({ windowMs: 10_000, maxRequests: 2 });
+  assert.deepEqual(limiter.check('1.2.3.4', 1000), { allowed: true, remaining: 1, retryAfterSec: 0 });
+  assert.deepEqual(limiter.check('1.2.3.4', 2000), { allowed: true, remaining: 0, retryAfterSec: 0 });
+
+  const blocked = limiter.check('1.2.3.4', 3000);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.remaining, 0);
+  assert.ok(blocked.retryAfterSec >= 1);
+
+  // Separate IP stays unaffected
+  assert.equal(limiter.check('5.6.7.8', 3000).allowed, true);
+  // Window expires for first IP
+  assert.equal(limiter.check('1.2.3.4', 12_000).allowed, true);
+  limiter.reset();
+  assert.equal(limiter.check('1.2.3.4', 12_001).remaining, 1);
+
+  // Payload validators
+  assert.equal(validateManifestPayload({ sampleUnits: [] }).ok, false);
+  assert.equal(
+    validateManifestPayload({
+      sampleUnits: Array.from({ length: 201 }, (_, i) => ({ id: `u${i}`, text: 'hello' })),
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateManifestPayload({
+      sampleUnits: [{ id: 'u1', kind: 'paragraph', page: 1, sectionId: 's1', text: 'Valid template line' }],
+    }).ok,
+    true
+  );
+
+  assert.equal(
+    validateGroundingPayload({
+      references: Array.from({ length: 21 }, () => ({ name: 'a.pdf', text: 'x' })),
+    }).ok,
+    false
+  );
+
+  assert.equal(validateRewritePayload({ units: [] }).ok, false);
+  assert.equal(
+    validateRewritePayload({
+      units: Array.from({ length: 31 }, (_, i) => ({ id: `u${i}`, text: 't' })),
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateRewritePayload({
+      units: [{ id: 'u1', kind: 'paragraph', wordCount: 5, text: 'Rewrite me cleanly.' }],
+      lockedEntities: ['State University'],
+      bannedTerms: ['myopia'],
+    }).ok,
+    true
+  );
+
+  assert.equal(
+    validateFixLeakagePayload({
+      items: Array.from({ length: 61 }, (_, i) => ({ unitId: `u${i}`, leakedTerms: ['a'], currentText: 'b' })),
+    }).ok,
+    false
+  );
+
+  assert.equal(validateParaphrasePayload({ currentText: 'hi' }).ok, false);
+  assert.equal(validateParaphrasePayload({ currentText: 'a'.repeat(10_001) }).ok, false);
+  assert.equal(
+    validateParaphrasePayload({
+      currentText: 'This is a valid scholarly sentence ready to be paraphrased.',
+      matchedPhrases: ['valid scholarly sentence'],
+    }).ok,
+    true
+  );
+});
+
+test('verifyUnitPrecision detects ungrounded numbers, dropped entities, citations, placeholders, script loss, and ±10% drift', () => {
+  const evidenceCards: EvidenceCard[] = [
+    {
+      id: 'ev-1',
+      keyFact: 'Regular micro-breaks reduced reported eye strain by 32% in a cohort of n = 240 adults.',
+      sampleOrStat: '32%, n=240, p<0.05',
+      authorYear: 'Kumar, 2024',
+      journalOrSource: 'J Ergonomics',
+      citationText: 'Kumar, R. (2024). J Ergonomics.',
+      sourceType: 'pubmed',
+      verificationStatus: 'pubmed_verified',
+      included: true,
+      verified: true,
+    },
+  ];
+  const lockedEntities = [
+    { id: 'le-1', value: 'Anna University', category: 'university' as const, locked: true },
+  ];
+
+  // Clean unit grounded in Evidence Card and within ±10% word count
+  const origClean =
+    'A prior survey at Anna University evaluated ergonomic habits across campus departments and documented moderate visual fatigue among students during exams.';
+  const rewrittenClean =
+    'A study at Anna University evaluated micro-break habits (Kumar, 2024) showing 32% lower strain across n=240 adults (p<0.05) during campus sessions.';
+  const cleanRes = verifyUnitPrecision(
+    {
+      id: 'u-clean',
+      sourceFile: 'word/document.xml',
+      pageNumber: 3,
+      sectionId: 'sec-1',
+      kind: 'paragraph',
+      text: origClean,
+      wordCount: origClean.split(/\s+/).length,
+    },
+    rewrittenClean,
+    { lockedEntities, evidenceCards, references: [], isLockedOrKeptOriginal: false }
+  );
+  assert.equal(cleanRes.status, 'verified');
+  assert.equal(cleanRes.flags.length, 0);
+  assert.ok(cleanRes.groundedNumbers.includes('32%'));
+  assert.ok(cleanRes.verifiedCitations.includes('(Kumar, 2024)'));
+
+  // Flagged unit: dropped locked entity, ungrounded 78% and 2029, unverified citation, placeholder, and >10% length drift
+  const flaggedRes = verifyUnitPrecision(
+    {
+      id: 'u-flag',
+      sourceFile: 'word/document.xml',
+      pageNumber: 4,
+      sectionId: 'sec-1',
+      kind: 'paragraph',
+      text: origClean,
+      wordCount: origClean.split(/\s+/).length,
+    },
+    'Unverified data shows 78% improvement in 2029 (Ghost, 2023) [Insert your verified data].',
+    { lockedEntities, evidenceCards, references: [], isLockedOrKeptOriginal: false }
+  );
+  assert.equal(flaggedRes.status, 'flagged');
+  const kinds = flaggedRes.flags.map((f) => f.kind);
+  assert.ok(kinds.includes('placeholder'));
+  assert.ok(kinds.includes('dropped_entity'));
+  assert.ok(kinds.includes('ungrounded_number'));
+  assert.ok(kinds.includes('unverified_citation'));
+  assert.ok(kinds.includes('length_drift'));
+  assert.ok(flaggedRes.ungroundedNumbers.includes('78%'));
+  assert.ok(flaggedRes.ungroundedNumbers.includes('2029'));
+
+  // Tiny heading (< 8 words) skips length drift
+  const headingRes = verifyUnitPrecision(
+    {
+      id: 'u-head',
+      sourceFile: 'word/document.xml',
+      pageNumber: 1,
+      sectionId: 'sec-1',
+      kind: 'heading',
+      text: 'Literature Review',
+      wordCount: 2,
+    },
+    'Comprehensive Review of Recent Empirical Literature',
+    { lockedEntities, evidenceCards, references: [], isLockedOrKeptOriginal: false }
+  );
+  assert.equal(headingRes.status, 'verified');
+
+  // userDataNote grounds local statistics
+  const localNoteRes = verifyUnitPrecision(
+    {
+      id: 'u-note',
+      sourceFile: 'word/document.xml',
+      pageNumber: 5,
+      sectionId: 'sec-1',
+      kind: 'paragraph',
+      text: 'Survey participants reported baseline workplace outcomes across selected teams during the term.',
+      wordCount: 12,
+    },
+    'Exactly 64% of the 150 participants reported improved workplace outcomes during the semester.',
+    {
+      lockedEntities,
+      evidenceCards,
+      references: [],
+      userDataNote: 'Final sample 150 participants; 64% improved.',
+      isLockedOrKeptOriginal: false,
+    }
+  );
+  assert.equal(localNoteRes.ungroundedNumbers.length, 0);
+
+  // Script loss check catches Tamil/Malayalam stripped during rewrite
+  const tamilRes = verifyUnitPrecision(
+    {
+      id: 'u-ta',
+      sourceFile: 'word/document.xml',
+      pageNumber: 9,
+      sectionId: 'sec-ta',
+      kind: 'paragraph',
+      text: 'கிட்டப்பார்வை மற்றும் கண் சோர்வு ஆய்வு',
+      wordCount: 5,
+      scriptHint: 'Tamil',
+    },
+    'Myopia and eye strain study translated to English only',
+    { lockedEntities, evidenceCards, references: [], isLockedOrKeptOriginal: false }
+  );
+  assert.equal(tamilRes.status, 'flagged');
+  assert.ok(tamilRes.flags.some((f) => f.kind === 'script_lost'));
+
+  // Document summary aggregates per-section verified/flagged counts
+  const doc: TemplateDocument = {
+    id: 't-prec',
+    fileName: 'thesis.docx',
+    format: 'docx',
+    fileSizeBytes: 512,
+    pageCount: 2,
+    units: [
+      {
+        id: 'u1',
+        sourceFile: 'word/document.xml',
+        pageNumber: 1,
+        sectionId: 'sec-a',
+        kind: 'paragraph',
+        text: origClean,
+        wordCount: origClean.split(/\s+/).length,
+      },
+      {
+        id: 'u2',
+        sourceFile: 'word/document.xml',
+        pageNumber: 2,
+        sectionId: 'sec-a',
+        kind: 'paragraph',
+        text: origClean,
+        wordCount: origClean.split(/\s+/).length,
+      },
+      {
+        id: 'u3',
+        sourceFile: 'word/document.xml',
+        pageNumber: 2,
+        sectionId: 'sec-lock',
+        kind: 'paragraph',
+        text: 'Official signed certificate.',
+        wordCount: 3,
+      },
+    ],
+    sections: [
+      { id: 'sec-a', title: 'Chapter 1', kind: 'chapter', pageStart: 1, pageEnd: 2, unitIds: ['u1', 'u2'], wordCount: 40, status: 'done' },
+      { id: 'sec-lock', title: 'Certificate', kind: 'certificate_or_approval', pageStart: 2, pageEnd: 2, unitIds: ['u3'], wordCount: 3, sensitive: true, sensitiveAction: 'keep_original', keepOriginalUnchanged: true, status: 'skipped' },
+    ],
+    tables: [],
+    assets: [],
+    quickDetectedNames: [],
+    headerPreview: [],
+    footerPreview: [],
+    uploadedAt: new Date().toISOString(),
+  };
+
+  const summary = verifyDocumentPrecision(
+    doc,
+    {
+      oldTopicSummary: 'old',
+      bannedTerms: [],
+      lockedEntities,
+      placeholdersNeeded: [],
+      keepExactNamesLocked: true,
+      generatedAt: new Date().toISOString(),
+      sourceModel: 'test',
+    },
+    {
+      u1: rewrittenClean,
+      u2: 'Fabricated 99% statistic in 2031 (Fake, 2022).',
+      u3: 'Should stay ignored because section is locked.',
+    },
+    evidenceCards,
+    []
+  );
+  assert.equal(summary.verifiedCount, 1);
+  assert.equal(summary.flaggedCount, 1);
+  assert.equal(summary.keptOriginalCount, 1);
+  assert.equal(summary.bySection['sec-a'].verified, 1);
+  assert.equal(summary.bySection['sec-a'].flagged, 1);
+  assert.deepEqual(summary.flaggedUnitIds, ['u2']);
+});
+
+test('annotateDiffText preserves exact text while tagging locked entities, figures, and citations', () => {
+  const sample = 'Anna University reported 32% (Kumar, 2024) versus 99% (Ghost, 2022).';
+  const segs = annotateDiffText(sample, {
+    lockedEntities: ['Anna University'],
+    groundedNumbers: ['32%'],
+    ungroundedNumbers: ['99%'],
+    verifiedCitations: ['(Kumar, 2024)'],
+    unverifiedCitations: ['(Ghost, 2022)'],
+  });
+  assert.equal(segs.map((s) => s.value).join(''), sample);
+  assert.ok(segs.some((s) => s.kind === 'locked_entity' && s.value === 'Anna University'));
+  assert.ok(segs.some((s) => s.kind === 'number' && s.value === '32%'));
+  assert.ok(segs.some((s) => s.kind === 'ungrounded_number' && s.value === '99%'));
+  assert.ok(segs.some((s) => s.kind === 'citation' && s.value === '(Kumar, 2024)'));
+  assert.ok(segs.some((s) => s.kind === 'unverified_citation' && s.value === '(Ghost, 2022)'));
+});
+
+test('buildSectionsFromUnits auto-locks Tamil and Malayalam sections unchanged by default', () => {
+  const sections = buildSectionsFromUnits([
+    {
+      id: 'h0',
+      sourceFile: 'word/document.xml',
+      pageNumber: 1,
+      sectionId: '',
+      kind: 'heading',
+      headingLevel: 1,
+      text: 'Appendix A: Tamil Questionnaire',
+      wordCount: 4,
+    },
+    {
+      id: 't1',
+      sourceFile: 'word/document.xml',
+      pageNumber: 1,
+      sectionId: '',
+      kind: 'paragraph',
+      text: 'உங்கள் பெயர் என்ன?',
+      wordCount: 3,
+      scriptHint: 'Tamil',
+    },
+    {
+      id: 'h1',
+      sourceFile: 'word/document.xml',
+      pageNumber: 2,
+      sectionId: '',
+      kind: 'heading',
+      headingLevel: 1,
+      text: 'Appendix B: Malayalam Form',
+      wordCount: 4,
+    },
+    {
+      id: 'm1',
+      sourceFile: 'word/document.xml',
+      pageNumber: 2,
+      sectionId: '',
+      kind: 'paragraph',
+      text: 'നിങ്ങളുടെ അഭിപ്രായം എഴുതുക',
+      wordCount: 3,
+      scriptHint: 'Malayalam',
+    },
+  ]);
+
+  assert.equal(sections.length, 2);
+  assert.equal(sections[0].kind, 'appendix_multilingual');
+  assert.equal(sections[0].sensitive, true);
+  assert.equal(sections[0].sensitiveAction, 'keep_original');
+  assert.equal(sections[0].keepOriginalUnchanged, true);
+  assert.ok(sections[0].sensitiveReason?.includes('Tamil'));
+
+  assert.equal(sections[1].kind, 'appendix_multilingual');
+  assert.equal(sections[1].sensitive, true);
+  assert.equal(sections[1].sensitiveAction, 'keep_original');
+  assert.equal(sections[1].keepOriginalUnchanged, true);
+  assert.ok(sections[1].sensitiveReason?.includes('Malayalam'));
+});
+
+
 
 
 

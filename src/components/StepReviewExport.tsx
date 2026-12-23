@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import type {
   AuditResult,
+  DocumentPrecisionSummary,
   EvidenceCard,
   ExternalSimilarityReport,
   PreservationManifest,
@@ -36,7 +37,7 @@ import type {
   TextUnit,
   TopicConfig,
 } from '../types/workspace';
-import { computeWordDiff } from '../lib/diff';
+import { annotateDiffText, computeWordDiff, type AnnotatedDiffKind } from '../lib/diff';
 import { countWords } from '../lib/docxXml';
 import { buildSvgMarkupString, SvgChartPreview } from '../lib/svgChartRenderer';
 import { sanitizeCsvOrFilename } from '../lib/audit';
@@ -73,6 +74,9 @@ interface StepReviewExportProps {
   onChangeExternalSimilarityReport?: (next: ExternalSimilarityReport | null) => void;
   onLockAllSensitiveSections?: () => void;
   onParaphraseUnit?: (unitId: string, matchedPhrases: string[]) => Promise<void>;
+  onRewriteSingleUnit?: (unitId: string) => Promise<void>;
+  onUseRealDataForSection?: (sectionId: string) => void;
+  precisionSummary?: DocumentPrecisionSummary | null;
   onRenumberCitations?: () => { style: string; unitsUpdated: number; citationsRenumbered: number } | null;
   selectedSectionId: string | null;
   focusedUnitId: string | null;
@@ -108,6 +112,9 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
   onChangeExternalSimilarityReport,
   onLockAllSensitiveSections,
   onParaphraseUnit,
+  onRewriteSingleUnit,
+  onUseRealDataForSection,
+  precisionSummary = null,
   onRenumberCitations,
   selectedSectionId,
   focusedUnitId,
@@ -127,6 +134,9 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
   onSaveProject,
 }) => {
   const [viewMode, setViewMode] = useState<ReviewViewMode>('side-by-side');
+  const [unitFilter, setUnitFilter] = useState<'all' | 'flagged'>('all');
+  const [rewritingUnitId, setRewritingUnitId] = useState<string | null>(null);
+  const [unitActionError, setUnitActionError] = useState<string | null>(null);
   const [auditPanel, setAuditPanel] = useState<'none' | 'leakages' | 'actions'>('none');
   const [similarityOpen, setSimilarityOpen] = useState(false);
   const [excludeQuotesAndRefs, setExcludeQuotesAndRefs] = useState(true);
@@ -178,6 +188,73 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
     const set = new Set(activeSection.unitIds);
     return template.units.filter((u) => set.has(u.id));
   }, [template, activeSection]);
+
+  const lockedEntityValues = useMemo(
+    () => (manifest?.lockedEntities ?? []).filter((e) => e.locked).map((e) => e.value),
+    [manifest]
+  );
+
+  const visibleUnits = useMemo(() => {
+    if (unitFilter === 'all' || !precisionSummary) return activeUnits;
+    return activeUnits.filter((u) => precisionSummary.byUnit[u.id]?.status === 'flagged');
+  }, [activeUnits, unitFilter, precisionSummary]);
+
+  const handleRewriteUnitClick = async (unitId: string) => {
+    if (!onRewriteSingleUnit) return;
+    setUnitActionError(null);
+    setRewritingUnitId(unitId);
+    try {
+      await onRewriteSingleUnit(unitId);
+    } catch (err) {
+      setUnitActionError(err instanceof Error ? err.message : 'Unable to rewrite this unit.');
+    } finally {
+      setRewritingUnitId(null);
+    }
+  };
+
+  const handleJumpToFirstFlagged = () => {
+    if (!template || !precisionSummary || precisionSummary.flaggedUnitIds.length === 0) return;
+    const firstId = precisionSummary.flaggedUnitIds[0];
+    const unit = template.units.find((u) => u.id === firstId);
+    if (!unit) return;
+    setUnitFilter('flagged');
+    if (viewMode === 'a4-preview') setViewMode('side-by-side');
+    onJumpToUnit(unit.sectionId, unit.id);
+  };
+
+  const annotatedSegmentClass = (kind: AnnotatedDiffKind): string => {
+    switch (kind) {
+      case 'unverified_citation':
+        return 'bg-red-200 text-red-950 font-semibold underline decoration-red-600 rounded px-0.5';
+      case 'ungrounded_number':
+        return 'bg-amber-200 text-amber-950 font-semibold underline decoration-amber-600 rounded px-0.5';
+      case 'locked_entity':
+        return 'bg-indigo-100 text-indigo-900 font-medium rounded px-0.5';
+      case 'citation':
+        return 'bg-sky-100 text-sky-900 rounded px-0.5';
+      case 'number':
+        return 'bg-slate-200/80 text-slate-900 rounded px-0.5';
+      default:
+        return '';
+    }
+  };
+
+  const annotatedSegmentTitle = (kind: AnnotatedDiffKind): string | undefined => {
+    switch (kind) {
+      case 'unverified_citation':
+        return 'Unverified citation — check source';
+      case 'ungrounded_number':
+        return 'Unverified figure — not found in Evidence Sheet, notes, or original';
+      case 'locked_entity':
+        return 'Locked entity (must remain verbatim)';
+      case 'citation':
+        return 'Verified citation';
+      case 'number':
+        return 'Grounded figure or date';
+      default:
+        return undefined;
+    }
+  };
 
   const pagesForPrint = useMemo(() => {
     if (!template) return [];
@@ -1325,29 +1402,58 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
           </section>
         )}
 
-        {/* View Mode Switcher + Quick Section Rewrite Actions */}
+        {/* View Mode Switcher + Triage Filter + Quick Section Rewrite Actions */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-            {(
-              [
-                { id: 'side-by-side', label: 'Side-by-Side Editor' },
-                { id: 'diff', label: 'Inline Diff' },
-                { id: 'a4-preview', label: 'A4 Print Preview' },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setViewMode(tab.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ts-transition ${
-                  viewMode === tab.id
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              {(
+                [
+                  { id: 'side-by-side', label: 'Side-by-Side Editor' },
+                  { id: 'diff', label: 'Annotated Diff' },
+                  { id: 'a4-preview', label: 'A4 Print Preview' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setViewMode(tab.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ts-transition ${
+                    viewMode === tab.id
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {viewMode !== 'a4-preview' && precisionSummary && (
+              <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg" role="group" aria-label="Filter units by precision status">
+                <button
+                  type="button"
+                  onClick={() => setUnitFilter('all')}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ts-transition ${
+                    unitFilter === 'all'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  All Units
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUnitFilter('flagged')}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap tabular-nums ts-transition ${
+                    unitFilter === 'flagged'
+                      ? 'bg-amber-50 text-amber-900 shadow-sm border border-amber-200'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Flagged Only ({precisionSummary.flaggedCount})
+                </button>
+              </div>
+            )}
           </div>
 
           {activeSection && viewMode !== 'a4-preview' && (
@@ -1409,6 +1515,7 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
               <ul className="divide-y divide-slate-100 max-h-[680px] overflow-y-auto">
                 {template.sections.map((sec) => {
                   const selected = activeSection?.id === sec.id;
+                  const secPrec = precisionSummary?.bySection[sec.id];
                   return (
                     <li key={sec.id}>
                       <button
@@ -1419,8 +1526,15 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                         }`}
                       >
                         <div className="text-xs font-semibold line-clamp-2">{sec.title}</div>
-                        <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                          p.{sec.pageStart} · {sec.status}
+                        <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums flex flex-wrap items-center gap-x-1.5">
+                          <span>
+                            p.{sec.pageStart} · {sec.status}
+                          </span>
+                          {secPrec && secPrec.flagged > 0 && (
+                            <span className="text-amber-800 font-semibold">
+                              · {secPrec.flagged} flagged
+                            </span>
+                          )}
                         </div>
                       </button>
                     </li>
@@ -1582,8 +1696,76 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                 </div>
               )}
 
+              {unitActionError && (
+                <div
+                  role="alert"
+                  className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3.5 py-2 flex items-center justify-between gap-2"
+                >
+                  <span>{unitActionError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setUnitActionError(null)}
+                    className="font-medium hover:underline shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              {viewMode === 'diff' && (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2">
+                  <span className="font-semibold text-slate-700">Annotated Diff Legend:</span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="px-1 rounded bg-red-100 text-red-900 line-through">removed</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="px-1 rounded bg-emerald-100 text-emerald-900">added</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="px-1 rounded bg-indigo-100 text-indigo-900 font-medium">Locked Entity</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="px-1 rounded bg-slate-200/80 text-slate-900">Grounded Figure/Date</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="px-1 rounded bg-sky-100 text-sky-900">Verified Citation</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="px-1 rounded bg-amber-200 text-amber-950 font-semibold underline decoration-amber-600">Unverified Figure</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="px-1 rounded bg-red-200 text-red-950 font-semibold underline decoration-red-600">Unverified Citation</span>
+                  </span>
+                </div>
+              )}
+
               <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-200">
-                {activeUnits.map((unit) => {
+                {visibleUnits.length === 0 ? (
+                  <div className="p-8 text-center space-y-3">
+                    <p className="text-sm text-slate-600">
+                      No flagged paragraphs in this section.
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      {precisionSummary && precisionSummary.flaggedUnitIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleJumpToFirstFlagged}
+                          className="px-3 py-1.5 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-md hover:bg-amber-100"
+                        >
+                          Jump to Flagged Unit ({precisionSummary.flaggedCount})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setUnitFilter('all')}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50"
+                      >
+                        Show All Units
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  visibleUnits.map((unit) => {
                   const nextText =
                     typeof rewrittenTexts[unit.id] === 'string'
                       ? rewrittenTexts[unit.id]
@@ -1595,6 +1777,8 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                   const unitSim = similarityReport?.hasReferences
                     ? similarityReport.unitResults[unit.id]
                     : undefined;
+                  const unitPrecision = precisionSummary?.byUnit[unit.id];
+                  const isFlagged = unitPrecision?.status === 'flagged';
 
                   return (
                     <div
@@ -1603,12 +1787,29 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                       className={`p-5 space-y-2.5 ${focused ? 'bg-amber-50/70' : ''}`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-                        <div className="tabular-nums">
-                          <span className="font-mono text-slate-700">{unit.id}</span> ·{' '}
-                          {unit.kind.replace(/_/g, ' ')} · p.{unit.pageNumber}
-                          {unit.scriptHint ? ` · ${unit.scriptHint}` : ''}
+                        <div className="tabular-nums flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span>
+                            <span className="font-mono text-slate-700">{unit.id}</span> ·{' '}
+                            {unit.kind.replace(/_/g, ' ')} · p.{unit.pageNumber}
+                            {unit.scriptHint ? ` · ${unit.scriptHint}` : ''}
+                          </span>
+                          {unitPrecision?.status === 'verified' && (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Verified</span>
+                            </span>
+                          )}
+                          {unitPrecision?.status === 'kept_original' && (
+                            <span className="text-slate-600 font-medium">Kept original</span>
+                          )}
+                          {isFlagged && (
+                            <span className="inline-flex items-center gap-1 text-amber-800 font-semibold">
+                              <AlertTriangle className="w-3.5 h-3.5" />
+                              <span>{unitPrecision.flags.length} flag{unitPrecision.flags.length === 1 ? '' : 's'}</span>
+                            </span>
+                          )}
                         </div>
-                        <div className="flex items-center gap-3 tabular-nums">
+                        <div className="flex flex-wrap items-center gap-3 tabular-nums">
                           {unitSim && unitSim.scorePercent > 0 && (
                             <span
                               className={`font-mono font-semibold ${
@@ -1629,6 +1830,9 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                           )}
                           <span className="font-mono">
                             {origWords} → {newWords} words
+                            {unitPrecision && unitPrecision.status !== 'kept_original' && origWords >= 8
+                              ? ` (${unitPrecision.driftPercent > 0 ? '+' : ''}${unitPrecision.driftPercent}%)`
+                              : ''}
                           </span>
                           {changed && (
                             <button
@@ -1637,11 +1841,66 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                               className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900"
                             >
                               <RotateCcw className="w-3 h-3" />
-                              <span>Reset</span>
+                              <span>Keep Original</span>
                             </button>
                           )}
                         </div>
                       </div>
+
+                      {isFlagged && unitPrecision && (
+                        <div className="bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2.5 space-y-2">
+                          <div className="space-y-1">
+                            {unitPrecision.flags.map((flag, fIdx) => (
+                              <div key={fIdx} className="text-[11px] text-amber-950 flex flex-wrap items-baseline gap-x-2">
+                                <span className="font-semibold text-amber-900">{flag.label}:</span>
+                                <span>{flag.detail}</span>
+                              </div>
+                            ))}
+                          </div>
+                          {!unit.locked && (
+                            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-amber-200/70">
+                              <button
+                                type="button"
+                                onClick={() => onResetUnit(unit.id)}
+                                className="px-2.5 py-1 text-[11px] font-medium text-slate-800 bg-white border border-slate-300 rounded hover:bg-slate-50"
+                              >
+                                Keep Original
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onEditUnitText(unit.id, '[Insert your verified data]')}
+                                className="px-2.5 py-1 text-[11px] font-medium text-slate-800 bg-white border border-slate-300 rounded hover:bg-slate-50"
+                              >
+                                Mark Placeholder
+                              </button>
+                              {onUseRealDataForSection && activeSection && (
+                                <button
+                                  type="button"
+                                  onClick={() => onUseRealDataForSection(activeSection.id)}
+                                  className="px-2.5 py-1 text-[11px] font-medium text-slate-800 bg-white border border-slate-300 rounded hover:bg-slate-50"
+                                >
+                                  Use My Real Data
+                                </button>
+                              )}
+                              {onRewriteSingleUnit && (
+                                <button
+                                  type="button"
+                                  disabled={rewritingUnitId === unit.id}
+                                  onClick={() => handleRewriteUnitClick(unit.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-indigo-700 rounded hover:bg-indigo-800 disabled:opacity-60"
+                                >
+                                  {rewritingUnitId === unit.id ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <RefreshCw className="w-3 h-3" />
+                                  )}
+                                  <span>{rewritingUnitId === unit.id ? 'Rewriting…' : 'Rewrite Again'}</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {viewMode === 'side-by-side' ? (
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1659,20 +1918,45 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                         </div>
                       ) : (
                         <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm leading-relaxed whitespace-pre-wrap">
-                          {computeWordDiff(unit.text, nextText).map((tok, idx) => (
-                            <span
-                              key={idx}
-                              className={
-                                tok.type === 'remove'
-                                  ? 'bg-red-100 text-red-900 line-through'
-                                  : tok.type === 'add'
-                                  ? 'bg-emerald-100 text-emerald-900'
-                                  : 'text-slate-800'
-                              }
-                            >
-                              {tok.value}
-                            </span>
-                          ))}
+                          {computeWordDiff(unit.text, nextText).map((tok, idx) => {
+                            const baseCls =
+                              tok.type === 'remove'
+                                ? 'bg-red-100 text-red-900 line-through'
+                                : tok.type === 'add'
+                                ? 'bg-emerald-100 text-emerald-900'
+                                : 'text-slate-800';
+                            if (tok.type === 'remove' || !unitPrecision) {
+                              return (
+                                <span key={idx} className={baseCls}>
+                                  {tok.value}
+                                </span>
+                              );
+                            }
+                            const segs = annotateDiffText(tok.value, {
+                              lockedEntities: lockedEntityValues,
+                              ungroundedNumbers: unitPrecision.ungroundedNumbers,
+                              groundedNumbers: unitPrecision.groundedNumbers,
+                              unverifiedCitations: unitPrecision.unverifiedCitations,
+                              verifiedCitations: unitPrecision.verifiedCitations,
+                            });
+                            return (
+                              <span key={idx} className={baseCls}>
+                                {segs.map((seg, sIdx) =>
+                                  seg.kind === 'plain' ? (
+                                    <React.Fragment key={sIdx}>{seg.value}</React.Fragment>
+                                  ) : (
+                                    <span
+                                      key={sIdx}
+                                      title={annotatedSegmentTitle(seg.kind)}
+                                      className={annotatedSegmentClass(seg.kind)}
+                                    >
+                                      {seg.value}
+                                    </span>
+                                  )
+                                )}
+                              </span>
+                            );
+                          })}
                         </div>
                       )}
 
@@ -1723,8 +2007,9 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                           </div>
                         )}
                     </div>
-                  );
-                })}
+                    );
+                  })
+                )}
               </div>
             </div>
           </div>
@@ -1813,11 +2098,27 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                       ]
                     : []),
                   {
+                    ok: (precisionSummary?.flaggedCount ?? 0) === 0,
+                    label: 'Paragraph precision checks (figures, citations, drift)',
+                    detail: precisionSummary
+                      ? precisionSummary.flaggedCount === 0
+                        ? `${precisionSummary.verifiedCount} verified`
+                        : `${precisionSummary.flaggedCount} flagged`
+                      : '—',
+                    onJump:
+                      precisionSummary && precisionSummary.flaggedCount > 0
+                        ? () => {
+                            setExportChecklistOpen(false);
+                            handleJumpToFirstFlagged();
+                          }
+                        : undefined,
+                  },
+                  {
                     ok: (audit?.studentActionItemsCount ?? 0) === 0,
                     label: 'Placeholders requiring author data',
                     detail: `${audit?.studentActionItemsCount ?? 0} left`,
                   },
-                ].map((row, idx) => (
+                ].map((row: { ok: boolean; label: string; detail: string; onJump?: () => void }, idx) => (
                   <li key={idx} className="px-3.5 py-2.5 flex items-center justify-between gap-3 bg-white">
                     <div className="flex items-center gap-2 min-w-0">
                       {row.ok ? (
@@ -1827,13 +2128,24 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                       )}
                       <span className="text-slate-800 font-medium truncate">{row.label}</span>
                     </div>
-                    <span
-                      className={`font-mono text-[11px] shrink-0 tabular-nums ${
-                        row.ok ? 'text-emerald-700' : 'text-amber-800 font-semibold'
-                      }`}
-                    >
-                      {row.detail}
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {row.onJump && (
+                        <button
+                          type="button"
+                          onClick={row.onJump}
+                          className="text-[11px] font-medium text-indigo-700 hover:underline whitespace-nowrap"
+                        >
+                          Review
+                        </button>
+                      )}
+                      <span
+                        className={`font-mono text-[11px] tabular-nums ${
+                          row.ok ? 'text-emerald-700' : 'text-amber-800 font-semibold'
+                        }`}
+                      >
+                        {row.detail}
+                      </span>
+                    </div>
                   </li>
                 ))}
               </ul>

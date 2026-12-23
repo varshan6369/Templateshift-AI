@@ -256,9 +256,20 @@ export async function exportLosslessDocxBlob(
   const originalBytes = base64ToUint8Array(template.originalDocxBase64);
   const zip = await JSZip.loadAsync(originalBytes);
 
+  const lockedSectionIds = new Set(
+    template.sections
+      .filter(
+        (s) =>
+          s.keepOriginalUnchanged ||
+          (s.sensitive && s.sensitiveAction === 'keep_original')
+      )
+      .map((s) => s.id)
+  );
+
   const unitsByFile = new Map<string, TextUnit[]>();
   for (const unit of template.units) {
     if (!unit.sourceFile.endsWith('.xml')) continue;
+    if (unit.locked || lockedSectionIds.has(unit.sectionId)) continue;
     const isHeaderFooter = unit.kind === 'header' || unit.kind === 'footer';
     if (isHeaderFooter && options?.replaceHeaderFooter === false) continue;
     const list = unitsByFile.get(unit.sourceFile) ?? [];

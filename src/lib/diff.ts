@@ -79,3 +79,94 @@ export function computeWordDiff(original: string, rewritten: string): DiffToken[
   }
   return merged;
 }
+
+export type AnnotatedDiffKind =
+  | 'plain'
+  | 'locked_entity'
+  | 'ungrounded_number'
+  | 'number'
+  | 'unverified_citation'
+  | 'citation';
+
+export interface AnnotatedDiffSegment {
+  kind: AnnotatedDiffKind;
+  value: string;
+}
+
+export interface AnnotateDiffOptions {
+  lockedEntities?: string[];
+  ungroundedNumbers?: string[];
+  groundedNumbers?: string[];
+  unverifiedCitations?: string[];
+  verifiedCitations?: string[];
+}
+
+/**
+ * Splits a text span into non-overlapping annotated segments preserving the exact original text.
+ * Priority order: unverified_citation > ungrounded_number > locked_entity > citation > number.
+ */
+export function annotateDiffText(
+  text: string,
+  options: AnnotateDiffOptions
+): AnnotatedDiffSegment[] {
+  if (!text) return [];
+
+  interface Span {
+    start: number;
+    end: number;
+    kind: AnnotatedDiffKind;
+    priority: number;
+  }
+
+  const spans: Span[] = [];
+
+  const addMatches = (terms: string[] | undefined, kind: AnnotatedDiffKind, priority: number, caseInsensitive: boolean) => {
+    if (!terms || terms.length === 0) return;
+    const hay = caseInsensitive ? text.toLowerCase() : text;
+    for (const raw of terms) {
+      const term = raw.trim();
+      if (!term) continue;
+      const needle = caseInsensitive ? term.toLowerCase() : term;
+      let pos = 0;
+      while ((pos = hay.indexOf(needle, pos)) !== -1) {
+        spans.push({ start: pos, end: pos + needle.length, kind, priority });
+        pos += Math.max(1, needle.length);
+      }
+    }
+  };
+
+  addMatches(options.unverifiedCitations, 'unverified_citation', 5, false);
+  addMatches(options.ungroundedNumbers, 'ungrounded_number', 4, false);
+  addMatches(options.lockedEntities, 'locked_entity', 3, true);
+  addMatches(options.verifiedCitations, 'citation', 2, false);
+  addMatches(options.groundedNumbers, 'number', 1, false);
+
+  if (spans.length === 0) {
+    return [{ kind: 'plain', value: text }];
+  }
+
+  // Sort by highest priority first, then earliest start, then longest span
+  spans.sort((a, b) => b.priority - a.priority || a.start - b.start || (b.end - b.start) - (a.end - a.start));
+
+  const accepted: Span[] = [];
+  for (const cand of spans) {
+    const overlaps = accepted.some((acc) => cand.start < acc.end && cand.end > acc.start);
+    if (!overlaps) accepted.push(cand);
+  }
+  accepted.sort((a, b) => a.start - b.start);
+
+  const segments: AnnotatedDiffSegment[] = [];
+  let cursor = 0;
+  for (const span of accepted) {
+    if (span.start > cursor) {
+      segments.push({ kind: 'plain', value: text.slice(cursor, span.start) });
+    }
+    segments.push({ kind: span.kind, value: text.slice(span.start, span.end) });
+    cursor = span.end;
+  }
+  if (cursor < text.length) {
+    segments.push({ kind: 'plain', value: text.slice(cursor) });
+  }
+  return segments;
+}
+

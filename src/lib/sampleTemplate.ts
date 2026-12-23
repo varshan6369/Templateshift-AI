@@ -327,18 +327,10 @@ const DOCUMENT_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   </w:body>
 </w:document>`;
 
-const SAMPLE_CORE_PROPS_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/">
-  <dc:title>Screen-Time Myopia Thesis Template</dc:title>
-  <dc:creator>Ms. Ananya Krishnan</dc:creator>
-  <cp:lastModifiedBy>Dr. Meenakshi Sundaram</cp:lastModifiedBy>
-</cp:coreProperties>`;
-
-export async function buildSampleDocxBuffer(): Promise<ArrayBuffer> {
+export async function createSampleDocxTemplate(): Promise<TemplateDocument> {
   const zip = new JSZip();
   zip.file('[Content_Types].xml', CONTENT_TYPES_XML);
   zip.file('_rels/.rels', ROOT_RELS_XML);
-  zip.file('docProps/core.xml', SAMPLE_CORE_PROPS_XML);
   zip.file('word/_rels/document.xml.rels', DOC_RELS_XML);
   zip.file('word/styles.xml', STYLES_XML);
   zip.file('word/settings.xml', SETTINGS_XML);
@@ -355,11 +347,7 @@ export async function buildSampleDocxBuffer(): Promise<ArrayBuffer> {
     zip.file('word/media/figure1_chart.png', chartPng);
   }
 
-  return zip.generateAsync({ type: 'arraybuffer' });
-}
-
-export async function createSampleDocxTemplate(): Promise<TemplateDocument> {
-  const buffer = await buildSampleDocxBuffer();
+  const buffer = await zip.generateAsync({ type: 'arraybuffer' });
   return parseDocxArrayBuffer(buffer, 'Sample_MSc_Thesis_Myopia_Template.docx', true);
 }
 
@@ -374,10 +362,6 @@ Key Reported Findings (Secondary Literature):
 2. Workstations lacking adjustable lumbar support and monitor eye-level alignment are associated with significantly higher odds of cervical pain compared to ergonomically configured desks.
 3. Structured micro-break interventions (2-minute mobility pauses every 45 minutes) combined with brief ergonomic coaching consistently reduce self-reported visual and musculoskeletal fatigue scores over 8–12 weeks.
 
-Reference Citations for Verification Testing:
-- Côté P, van der Velde G, Cassidy JD, et al. The burden and determinants of neck pain in workers. European Spine Journal. 2008;17(Suppl 1):60-74. doi:10.1007/s00586-008-0626-9
-- Hoe VCW, Urquhart DM, Kelsall HL, Sim MR. Ergonomic interventions for preventing work-related musculoskeletal disorders of the upper limb and neck among office workers. Cochrane Database of Systematic Reviews. 2018;(10):CD008570. doi:10.1002/14651858.CD008570.pub3
-
 Note: These are literature-derived benchmarks only. Primary participant data from the current study site must be inserted directly by the investigator before submission.`;
 
   return {
@@ -391,67 +375,5 @@ Note: These are literature-derived benchmarks only. Primary participant data fro
     isPrimaryCitationSource: true,
     extractedAt: new Date().toISOString(),
   };
-}
-
-export async function createSampleTestPackZipBlob(): Promise<Blob> {
-  const zip = new JSZip();
-  const docxBuffer = await buildSampleDocxBuffer();
-  const ref = createSampleReferenceFile();
-
-  const turnitinSample = `Turnitin Originality Report
-Submission ID: trn:oid:::1:9048215
-Submission Date: 2026-12-20
-Word Count: 11,840
-Similarity Index 11%
-Internet Sources 6%
-Publications 4%
-Student Papers 2%
-Exclude quotes: On
-Exclude bibliography: On
-Exclude matches: 5 words
-`;
-
-  const copyleaksSample = `Copyleaks Similarity Report
-Scan ID: cl-8472910
-Date Scanned: 2026-12-21
-Word Count: 11,840 words
-Identical: 3.5%
-Minor Changes: 2.0%
-Related Meaning: 6.5%
-Exclude quotes: On
-Exclude references: On
-`;
-
-  const readmeText = `TemplateShift AI — Sample Test Pack
-===================================
-
-Files included:
-1. 1_Old_Thesis_Template.docx
-   Upload in Card 3 (Format Template File). Includes cover page, university crest,
-   Ethics Approval certificate, Chapter 1, Chapter 4 table, references, Tamil appendix,
-   headers/footers, and sample hidden author metadata (auto-scrubbed on upload).
-
-2. 2_Research_Paper_Ergonomics.txt
-   Upload in Card 2 (Research Papers). Includes two real DOIs for testing PubMed/Crossref
-   verification in Step 2 and real-time 5-word similarity checks in Step 4.
-
-3. 3_Turnitin_Sample_Report.txt
-4. 4_Copyleaks_Sample_Report.txt
-   Optional test files for the "Import Report" button on the Turnitin / Copyleaks
-   Report Summary card in Step 4 (Review & Export).
-
-Suggested Step 1 New Topic:
-- Title: A Descriptive Study to Assess Workplace Ergonomics and Musculoskeletal Discomfort Among IT Professionals
-- Population / Location: Software engineers aged 24-40, Urban Tech Parks
-- Citation Style: Vancouver
-`;
-
-  zip.file('1_Old_Thesis_Template.docx', docxBuffer);
-  zip.file('2_Research_Paper_Ergonomics.txt', ref.text);
-  zip.file('3_Turnitin_Sample_Report.txt', turnitinSample);
-  zip.file('4_Copyleaks_Sample_Report.txt', copyleaksSample);
-  zip.file('0_README_How_To_Test.txt', readmeText);
-
-  return zip.generateAsync({ type: 'blob' });
 }
 

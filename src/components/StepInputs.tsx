@@ -5,7 +5,6 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
-  Download,
   FileCheck2,
   FileText,
   Globe,
@@ -14,8 +13,8 @@ import {
   Trash2,
   Upload,
   AlertTriangle,
+  ShieldCheck,
 } from 'lucide-react';
-import { createSampleTestPackZipBlob } from '../lib/sampleTemplate';
 import type { ReferenceFile, TemplateDocument, TopicConfig } from '../types/workspace';
 
 interface StepInputsProps {
@@ -32,6 +31,8 @@ interface StepInputsProps {
   isLoadingTemplate: boolean;
   isLoadingRefs: boolean;
   onProceedToManifest: () => void;
+  onDeleteSession?: () => void;
+  hasActiveDraft?: boolean;
   errorMessage: string | null;
 }
 
@@ -55,6 +56,8 @@ export const StepInputs: React.FC<StepInputsProps> = ({
   isLoadingTemplate,
   isLoadingRefs,
   onProceedToManifest,
+  onDeleteSession,
+  hasActiveDraft = false,
   errorMessage,
 }) => {
   const refInput = useRef<HTMLInputElement>(null);
@@ -62,22 +65,7 @@ export const StepInputs: React.FC<StepInputsProps> = ({
   const [dragRefActive, setDragRefActive] = useState(false);
   const [dragTplActive, setDragTplActive] = useState(false);
   const [showPrefs, setShowPrefs] = useState(false);
-  const [isDownloadingPack, setIsDownloadingPack] = useState(false);
-
-  const handleDownloadTestPack = async () => {
-    setIsDownloadingPack(true);
-    try {
-      const blob = await createSampleTestPackZipBlob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'TemplateShift_Test_Files.zip';
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } finally {
-      setIsDownloadingPack(false);
-    }
-  };
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   const canProceed = Boolean(topic.title.trim().length >= 5 && template);
   const headingCount = template?.units.filter((u) => u.kind === 'heading').length ?? 0;
@@ -97,27 +85,15 @@ export const StepInputs: React.FC<StepInputsProps> = ({
             Keep your original college crest, images, margins, fonts, headers, footers, and names untouched while AI updates only the topic-specific writing.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={handleDownloadTestPack}
-            disabled={isDownloadingPack || isLoadingTemplate}
-            className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0 ts-transition disabled:opacity-60"
-            title="Download sample .docx template, research paper, and Turnitin/Copyleaks report files"
-          >
-            <Download className="w-4 h-4" />
-            <span>{isDownloadingPack ? 'Preparing…' : 'Test Files (.zip)'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={onLoadSampleWorkspace}
-            disabled={isLoadingTemplate}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 whitespace-nowrap shrink-0 ts-transition disabled:opacity-60"
-          >
-            <BookOpen className="w-4 h-4" />
-            <span>Try Sample Thesis</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={onLoadSampleWorkspace}
+          disabled={isLoadingTemplate}
+          className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 whitespace-nowrap shrink-0 ts-transition disabled:opacity-60"
+        >
+          <BookOpen className="w-4 h-4" />
+          <span>Try Sample Thesis</span>
+        </button>
       </div>
 
       {errorMessage && (
@@ -590,6 +566,55 @@ export const StepInputs: React.FC<StepInputsProps> = ({
           </div>
         </section>
       </div>
+
+      {/* File Handling & Privacy Notice */}
+      <section className="bg-slate-50 border border-slate-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3 max-w-3xl">
+          <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+          <div className="space-y-1 text-xs text-slate-600 leading-relaxed">
+            <h2 className="text-sm font-semibold text-slate-900">File Handling &amp; Privacy</h2>
+            <p>
+              DOCX and PDF parsing, metadata scrubbing, leakage checks, and paragraph precision verification run locally in your browser. Only the text segments sent for adaptation pass through the server AI proxy and are not stored by TemplateShift AI after your session ends. Use <strong>Delete Session</strong> anytime to clear saved workspace data from this browser.
+            </p>
+          </div>
+        </div>
+
+        {onDeleteSession && (
+          <div className="shrink-0">
+            {!confirmDeleteOpen ? (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteOpen(true)}
+                disabled={!hasActiveDraft && !template && references.length === 0 && !topic.title.trim()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap ts-transition"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Session</span>
+              </button>
+            ) : (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeleteSession();
+                    setConfirmDeleteOpen(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-red-700 rounded-lg hover:bg-red-800 whitespace-nowrap"
+                >
+                  <span>Confirm Delete</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteOpen(false)}
+                  className="px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 whitespace-nowrap"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
     </div>
   );
 };

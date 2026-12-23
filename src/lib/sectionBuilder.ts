@@ -18,9 +18,12 @@ const CHAPTER_HEADING_RE = /^(chapter\s*[ivxlcdm\d]+|section\s*\d+|part\s*[ivxlc
 function classifySection(
   title: string,
   units: TextUnit[]
-): Pick<TemplateSection, 'kind' | 'sensitive' | 'sensitiveReason' | 'sensitiveAction'> {
+): Pick<TemplateSection, 'kind' | 'sensitive' | 'sensitiveReason' | 'sensitiveAction' | 'keepOriginalUnchanged'> {
   const combinedSample = `${title}\n${units.slice(0, 6).map((u) => u.text).join('\n')}`;
-  const hasNonLatin = units.some((u) => Boolean(u.scriptHint));
+  const detectedScripts = Array.from(
+    new Set(units.map((u) => u.scriptHint).filter((s): s is string => Boolean(s)))
+  );
+  const hasNonLatin = detectedScripts.length > 0;
 
   if (units.every((u) => u.kind === 'header' || u.kind === 'footer')) {
     return { kind: 'header_footer', sensitive: false };
@@ -52,12 +55,15 @@ function classifySection(
     };
   }
 
-  if (APPENDIX_TOOL_RE.test(title) && hasNonLatin) {
-    return { kind: 'appendix_multilingual', sensitive: false };
-  }
-
   if (hasNonLatin) {
-    return { kind: 'appendix_multilingual', sensitive: false };
+    const scriptList = detectedScripts.join('/');
+    return {
+      kind: 'appendix_multilingual',
+      sensitive: true,
+      sensitiveAction: 'keep_original',
+      keepOriginalUnchanged: true,
+      sensitiveReason: `Contains ${scriptList} script — locked unchanged by default so formatting and native wording stay intact. Uncheck "Keep unchanged" to rewrite.`,
+    };
   }
 
   if (APPENDIX_TOOL_RE.test(title)) {

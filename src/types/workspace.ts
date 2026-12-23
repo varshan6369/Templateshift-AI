@@ -331,6 +331,47 @@ export interface AuditResult {
   checkedAt: string;
 }
 
+export type PrecisionFlagKind =
+  | 'ungrounded_number'
+  | 'dropped_entity'
+  | 'unverified_citation'
+  | 'length_drift'
+  | 'script_lost'
+  | 'placeholder';
+
+export interface UnitPrecisionFlag {
+  kind: PrecisionFlagKind;
+  label: string;
+  detail: string;
+  tokens?: string[];
+}
+
+export interface UnitPrecisionResult {
+  unitId: string;
+  sectionId: string;
+  pageNumber: number;
+  status: 'verified' | 'flagged' | 'kept_original';
+  originalWords: number;
+  rewrittenWords: number;
+  driftPercent: number;
+  flags: UnitPrecisionFlag[];
+  ungroundedNumbers: string[];
+  groundedNumbers: string[];
+  droppedEntities: string[];
+  unverifiedCitations: string[];
+  verifiedCitations: string[];
+}
+
+export interface DocumentPrecisionSummary {
+  byUnit: Record<string, UnitPrecisionResult>;
+  bySection: Record<string, { verified: number; flagged: number; keptOriginal: number }>;
+  verifiedCount: number;
+  flaggedCount: number;
+  keptOriginalCount: number;
+  flagCountsByKind: Record<PrecisionFlagKind, number>;
+  flaggedUnitIds: string[];
+}
+
 export interface SvgChartSeriesItem {
   label: string;
   value: number;

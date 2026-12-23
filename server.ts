@@ -1,9 +1,18 @@
 import dotenv from 'dotenv';
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import { GoogleGenAI } from '@google/genai';
+import {
+  createRateLimiter,
+  validateFixLeakagePayload,
+  validateGroundingPayload,
+  validateManifestPayload,
+  validateParaphrasePayload,
+  validateRewritePayload,
+  type SlidingWindowRateLimiter,
+} from './src/lib/serverGuards.ts';
 
 // Also support .env.local for local setups without overriding existing env vars
 dotenv.config({ path: '.env.local' });
@@ -11,7 +20,81 @@ dotenv.config({ path: '.env.local' });
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-app.use(express.json({ limit: '20mb' }));
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  // Note: X-Frame-Options is intentionally omitted so embedded workspace previews render properly.
+  next();
+});
+
+app.use(express.json({ limit: '10mb' }));
+
+// Return clean JSON for malformed or oversized request bodies instead of HTML stack traces
+app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  if (!err || typeof err !== 'object') {
+    next();
+    return;
+  }
+  const e = err as { type?: string; status?: number };
+  if (e.type === 'entity.too.large' || e.status === 413) {
+    res.status(413).json({
+      error: 'Request payload exceeds the 10 MB limit. Split large chapters or trim oversized excerpts.',
+      code: 'payload_too_large',
+    });
+    return;
+  }
+  if (e.type === 'entity.parse.failed' || (err instanceof SyntaxError && e.status === 400)) {
+    res.status(400).json({
+      error: 'Malformed JSON request body.',
+      code: 'invalid_json',
+    });
+    return;
+  }
+  next(err);
+});
+
+const geminiModelCheckLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 20 });
+const geminiWriteLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 45 });
+const citationLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
+
+const pruneTimer = setInterval(() => {
+  const now = Date.now();
+  geminiModelCheckLimiter.prune(now);
+  geminiWriteLimiter.prune(now);
+  citationLimiter.prune(now);
+}, 5 * 60_000);
+pruneTimer.unref?.();
+
+function rateLimitMiddleware(limiter: SlidingWindowRateLimiter, label: string) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+    const result = limiter.check(clientIp);
+    res.setHeader('X-RateLimit-Remaining', String(result.remaining));
+    if (!result.allowed) {
+      res.setHeader('Retry-After', String(result.retryAfterSec));
+      res.status(429).json({
+        error: `Too many ${label} requests from this address. Please wait ${result.retryAfterSec}s and try again.`,
+        code: 'rate_limited',
+        retryAfterSec: result.retryAfterSec,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+app.use('/api/gemini/models', rateLimitMiddleware(geminiModelCheckLimiter, 'model check'));
+app.use('/api/gemini/test', rateLimitMiddleware(geminiModelCheckLimiter, 'connection test'));
+app.use('/api/gemini/manifest', rateLimitMiddleware(geminiWriteLimiter, 'manifest'));
+app.use('/api/gemini/grounding-summary', rateLimitMiddleware(geminiWriteLimiter, 'evidence'));
+app.use('/api/gemini/rewrite-section', rateLimitMiddleware(geminiWriteLimiter, 'rewrite'));
+app.use('/api/gemini/fix-leakage', rateLimitMiddleware(geminiWriteLimiter, 'leakage cleanup'));
+app.use('/api/gemini/paraphrase-unit', rateLimitMiddleware(geminiWriteLimiter, 'paraphrase'));
+app.use('/api/citations', rateLimitMiddleware(citationLimiter, 'citation'));
 
 const ALLOWED_MODEL_RE = /^[a-zA-Z0-9._-]+$/;
 const DEFAULT_MODEL = 'gemini-3-flash-preview';
@@ -506,8 +589,12 @@ app.post('/api/gemini/test', async (req: Request, res: Response) => {
 app.post('/api/gemini/manifest', async (req: Request, res: Response) => {
   try {
     const model = getSafeModel(req.body?.model);
+    const validated = validateManifestPayload(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, code: 'bad_request' });
+      return;
+    }
     const {
-      accuracyMode,
       fileName,
       newTopicTitle,
       quickDetectedNames,
@@ -515,26 +602,22 @@ app.post('/api/gemini/manifest', async (req: Request, res: Response) => {
       footerPreview,
       sections,
       sampleUnits,
-    } = req.body ?? {};
-
-    if (!Array.isArray(sampleUnits) || sampleUnits.length === 0) {
-      res.status(400).json({ error: 'Template content is required to build the preservation manifest.' });
-      return;
-    }
+    } = validated.value;
+    const accuracyMode = req.body?.accuracyMode;
 
     const clients = getGeminiClients();
     const prompt = [
-      `Analyze this academic template "${String(fileName || 'template')}" that must be adapted to the NEW topic: "${String(newTopicTitle || '')}".`,
+      `Analyze this academic template "${fileName}" that must be adapted to the NEW topic: "${newTopicTitle}".`,
       `Return strictly valid JSON with:`,
       `- oldTopicSummary: concise 1-2 sentence summary of the old template's topic.`,
       `- bannedOldTopicTerms: 15-35 topic-specific keywords, abbreviations, and old citations/authors that MUST be completely purged.`,
       `- lockedEntities: EVERY institution name, university, college, department, address, degree, academic year, guide name, dean name, student/author name, family acknowledgement name, and header/footer text that must stay 100% EXACT.`,
       `- placeholdersNeeded: sections with primary participant data, collected survey results, interview quotes, ethics certificates, or signature scans from the old study.`,
       ``,
-      `Headers: ${JSON.stringify(headerPreview || [])}`,
-      `Footers: ${JSON.stringify(footerPreview || [])}`,
-      `Pre-detected names: ${JSON.stringify(quickDetectedNames || [])}`,
-      `Sections: ${JSON.stringify(sections || [])}`,
+      `Headers: ${JSON.stringify(headerPreview)}`,
+      `Footers: ${JSON.stringify(footerPreview)}`,
+      `Pre-detected names: ${JSON.stringify(quickDetectedNames)}`,
+      `Sections: ${JSON.stringify(sections)}`,
       `Document text sample: ${JSON.stringify(sampleUnits)}`,
     ].join('\n');
 
@@ -658,22 +741,26 @@ app.post('/api/gemini/manifest', async (req: Request, res: Response) => {
 app.post('/api/gemini/grounding-summary', async (req: Request, res: Response) => {
   try {
     const model = getSafeModel(req.body?.model);
+    const validated = validateGroundingPayload(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, code: 'bad_request' });
+      return;
+    }
     const {
       accuracyMode,
       enableSearchGrounding,
       topic,
-      references,
       searchMore,
-      excludeTitles,
     } = req.body ?? {};
+    const { references, excludeTitles } = validated.value;
 
     const clients = getGeminiClients();
-    const hasRefs = Array.isArray(references) && references.length > 0;
+    const hasRefs = references.length > 0;
     const refBlocks = hasRefs
       ? references
           .map(
-            (r: any, idx: number) =>
-              `--- Uploaded Reference ${idx + 1}: ${r.name} (primary: ${Boolean(r.isPrimary)}) ---\n${r.text}`
+            (r, idx) =>
+              `--- Uploaded Reference ${idx + 1}: ${r.name} (primary: ${r.isPrimary}) ---\n${r.text}`
           )
           .join('\n\n')
       : '';
@@ -846,6 +933,11 @@ function buildScholarlySystemInstruction(
 app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
   try {
     const model = getSafeModel(req.body?.model);
+    const validated = validateRewritePayload(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, code: 'bad_request' });
+      return;
+    }
     const {
       accuracyMode,
       enableSearchGrounding,
@@ -853,28 +945,38 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
       sectionTitle,
       sectionKind,
       topic,
+    } = req.body ?? {};
+    const {
       lockedEntities,
       bannedTerms,
       evidenceCards,
       referenceExcerpts,
       userDataNote,
       units,
-    } = req.body ?? {};
-
-    if (!Array.isArray(units) || units.length === 0) {
-      res.status(400).json({ error: 'No text units supplied for section rewriting.' });
-      return;
-    }
+    } = validated.value;
 
     const clients = getGeminiClients();
     const isPrimaryResults = sectionKind === 'results_primary_data';
+
+    const isStrictLength = rewriteMode !== 'shorten';
+    const unitsWithBounds = units.map((u: any) => {
+      const wc = Number(u.wordCount) || String(u.text || '').trim().split(/\s+/).filter(Boolean).length;
+      if (isStrictLength && wc >= 8) {
+        return {
+          ...u,
+          targetWordMin: Math.max(1, Math.floor(wc * 0.9)),
+          targetWordMax: Math.ceil(wc * 1.1),
+        };
+      }
+      return u;
+    });
 
     const modeDirective =
       rewriteMode === 'shorten'
         ? 'ACTION MODE: SHORTEN — Make each unit approximately 20–30% more concise while keeping every locked name, citation, and core academic meaning intact.'
         : rewriteMode === 'more_formal'
-        ? 'ACTION MODE: MORE FORMAL — Elevate vocabulary, tone, and academic register to formal thesis/publication prose while preserving approximate length and exact citations.'
-        : 'ACTION MODE: REWRITE — Match approximate wordCount per unit so original page density and pagination stay intact.';
+        ? 'ACTION MODE: MORE FORMAL — Elevate vocabulary, tone, and academic register to formal thesis/publication prose while staying strictly within ±10% of each unit wordCount (targetWordMin–targetWordMax) and preserving exact citations.'
+        : 'ACTION MODE: REWRITE — Strictly stay within ±10% of each unit wordCount (use targetWordMin–targetWordMax when provided) so page density, margins, and pagination stay intact. Keep headings as headings and list/bullet items as list/bullet items.';
 
     const approvedEvidence = Array.isArray(evidenceCards)
       ? evidenceCards.filter((c: any) => c.included)
@@ -899,6 +1001,7 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
 
     const prompt = [
       modeDirective,
+      `STRICT ANTI-HALLUCINATION RULES: NEVER invent or alter numbers, percentages, p-values, sample sizes (n=...), dates, years, statistics, citations, or participant quotes. If a required figure is not in the Approved Evidence Sheet, user data note, uploaded reference excerpts, or original locked text, insert "[Verify local figure]" or "[Insert your verified data]" instead of guessing.`,
       `NEW topic: "${String(topic?.title || '')}".`,
       topic?.population ? `Target population/setting: ${topic.population}` : '',
       topic?.notes ? `Author notes: ${topic.notes}` : '',
@@ -922,8 +1025,8 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
       `UPLOADED REFERENCE EXCERPTS (paraphrase originally — do NOT copy phrasing verbatim):`,
       refText,
       ``,
-      `TEXT UNITS TO UPDATE (if a unit has scriptHint such as "Tamil", write naturally in THAT SAME language!):`,
-      JSON.stringify(units),
+      `TEXT UNITS TO UPDATE (if a unit has scriptHint such as "Tamil" or "Malayalam", write naturally in THAT SAME language; preserve targetWordMin–targetWordMax whenever present):`,
+      JSON.stringify(unitsWithBounds),
       ``,
       `Return valid JSON: { "replacements": [ { "id": "<unitId>", "text": "<updated text>" } ] } covering EVERY input unit ID exactly once.`,
     ]
@@ -994,9 +1097,15 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
 app.post('/api/gemini/fix-leakage', async (req: Request, res: Response) => {
   try {
     const model = getSafeModel(req.body?.model);
-    const { accuracyMode, topic, lockedEntities, bannedTerms, items } = req.body ?? {};
+    const validated = validateFixLeakagePayload(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, code: 'bad_request' });
+      return;
+    }
+    const { accuracyMode, topic } = req.body ?? {};
+    const { lockedEntities, bannedTerms, items } = validated.value;
 
-    if (!Array.isArray(items) || items.length === 0) {
+    if (items.length === 0) {
       res.json({ replacements: {} });
       return;
     }
@@ -1065,35 +1174,30 @@ app.post('/api/gemini/fix-leakage', async (req: Request, res: Response) => {
 app.post('/api/gemini/paraphrase-unit', async (req: Request, res: Response) => {
   try {
     const model = getSafeModel(req.body?.model);
-    const {
-      accuracyMode,
-      topic,
-      lockedEntities,
-      currentText,
-      matchedPhrases,
-      wordCount,
-      scriptHint,
-    } = req.body ?? {};
-
-    if (typeof currentText !== 'string' || currentText.trim().length < 5) {
-      res.status(400).json({ error: 'No text supplied for paraphrasing.' });
+    const validated = validateParaphrasePayload(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, code: 'bad_request' });
       return;
     }
-
-    const safePhrases = Array.isArray(matchedPhrases)
-      ? matchedPhrases.filter((p): p is string => typeof p === 'string').slice(0, 8)
-      : [];
+    const { accuracyMode, topic } = req.body ?? {};
+    const {
+      lockedEntities,
+      currentText,
+      matchedPhrases: safePhrases,
+      wordCount,
+      scriptHint,
+    } = validated.value;
 
     const clients = getGeminiClients();
     const prompt = [
       `Paraphrase the following academic passage originally so it expresses the same scholarly meaning without reusing phrasing from the overlapping source spans.`,
-      `Keep approximate word count (~${Number(wordCount) || currentText.trim().split(/\s+/).length} words).`,
-      scriptHint ? `Keep the output strictly in ${String(scriptHint)}.` : '',
-      `Keep ALL in-text citations, numbers, and statistics accurate and keep these locked entities 100% verbatim: ${JSON.stringify(Array.isArray(lockedEntities) ? lockedEntities : [])}.`,
+      `Keep approximate word count (~${wordCount} words).`,
+      scriptHint ? `Keep the output strictly in ${scriptHint}.` : '',
+      `Keep ALL in-text citations, numbers, and statistics accurate and keep these locked entities 100% verbatim: ${JSON.stringify(lockedEntities)}.`,
       safePhrases.length > 0
         ? `Overlapping phrases to reword completely (while preserving meaning and attribution): ${JSON.stringify(safePhrases)}`
         : '',
-      `PASSAGE:\n${currentText.slice(0, 6000)}`,
+      `PASSAGE:\n${currentText}`,
       `Return valid JSON: { "text": "<paraphrased passage>" }.`,
     ]
       .filter(Boolean)

@@ -15,6 +15,7 @@ interface TopBarProps {
   onOpenProjects?: () => void;
   savedProjectCount?: number;
   onNewSession?: () => void;
+  onGoHome?: () => void;
   hasTemplate: boolean;
 }
 
@@ -36,6 +37,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenProjects,
   savedProjectCount = 0,
   onNewSession,
+  onGoHome,
   hasTemplate,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -52,7 +54,8 @@ export const TopBar: React.FC<TopBarProps> = ({
         {/* Brand / Home trigger */}
         <button
           type="button"
-          onClick={() => onSelectTab('inputs')}
+          onClick={() => (onGoHome ? onGoHome() : onSelectTab('inputs'))}
+          title={onGoHome ? 'Back to welcome overview' : 'Back to setup'}
           className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 hover:text-indigo-800 ts-transition"
         >
           TemplateShift AI

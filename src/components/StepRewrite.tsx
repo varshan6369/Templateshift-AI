@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import type {
+  DocumentPrecisionSummary,
   LogEntry,
   SensitiveAction,
   TemplateDocument,
@@ -40,6 +41,7 @@ interface StepRewriteProps {
   onUpdateSectionDataNote: (sectionId: string, note: string) => void;
   onOpenBatchQueue?: () => void;
   batchQueueCount?: number;
+  precisionSummary?: DocumentPrecisionSummary | null;
   onNext: () => void;
 }
 
@@ -65,6 +67,7 @@ export const StepRewrite: React.FC<StepRewriteProps> = ({
   onUpdateSectionDataNote,
   onOpenBatchQueue,
   batchQueueCount = 0,
+  precisionSummary = null,
   onNext,
 }) => {
   const [expandedDataId, setExpandedDataId] = useState<string | null>(null);
@@ -218,7 +221,18 @@ export const StepRewrite: React.FC<StepRewriteProps> = ({
             {progressText || `${doneCount} of ${totalSections} sections ready`}
             {errorCount > 0 ? ` · ${errorCount} needs retry` : ''}
           </span>
-          <div className="flex items-center gap-3 text-slate-500">
+          <div className="flex flex-wrap items-center gap-3 text-slate-500">
+            {precisionSummary && (precisionSummary.verifiedCount > 0 || precisionSummary.flaggedCount > 0) && (
+              <span className="text-slate-700 font-medium tabular-nums">
+                <span className="text-emerald-700">{precisionSummary.verifiedCount} verified</span>
+                {precisionSummary.flaggedCount > 0 ? (
+                  <>
+                    {' · '}
+                    <span className="text-amber-800">{precisionSummary.flaggedCount} flagged</span>
+                  </>
+                ) : null}
+              </span>
+            )}
             <span>Evidence Sheet: {approvedEvidenceCount} cards</span>
             <span className="font-mono text-slate-700">{activeModel}</span>
             <span className="font-mono text-indigo-700 font-semibold">{pct}%</span>
@@ -248,11 +262,34 @@ export const StepRewrite: React.FC<StepRewriteProps> = ({
                       <span className="text-xs font-medium text-indigo-700">· Native script preserved</span>
                     )}
                   </div>
-                  <div className="text-xs text-slate-500 tabular-nums">
-                    {sec.kind.replace(/_/g, ' ')} · p.
-                    {sec.pageStart === sec.pageEnd ? sec.pageStart : `${sec.pageStart}–${sec.pageEnd}`} ·{' '}
-                    {sec.unitIds.length} text units · {sec.wordCount.toLocaleString()} words
+                  <div className="text-xs text-slate-500 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span>
+                      {sec.kind.replace(/_/g, ' ')} · p.
+                      {sec.pageStart === sec.pageEnd ? sec.pageStart : `${sec.pageStart}–${sec.pageEnd}`} ·{' '}
+                      {sec.unitIds.length} text units · {sec.wordCount.toLocaleString()} words
+                    </span>
+                    {precisionSummary?.bySection[sec.id] &&
+                      (precisionSummary.bySection[sec.id].verified > 0 ||
+                        precisionSummary.bySection[sec.id].flagged > 0) && (
+                        <span className="font-medium">
+                          ·{' '}
+                          <span className="text-emerald-700">
+                            {precisionSummary.bySection[sec.id].verified} Verified
+                          </span>
+                          {precisionSummary.bySection[sec.id].flagged > 0 && (
+                            <>
+                              {' / '}
+                              <span className="text-amber-800">
+                                {precisionSummary.bySection[sec.id].flagged} Flagged
+                              </span>
+                            </>
+                          )}
+                        </span>
+                      )}
                   </div>
+                  {sec.sensitiveReason && (
+                    <div className="text-xs text-slate-600 pt-0.5">{sec.sensitiveReason}</div>
+                  )}
                   {sec.lastError && (
                     <div className="text-xs text-red-700 pt-0.5">{sec.lastError}</div>
                   )}
