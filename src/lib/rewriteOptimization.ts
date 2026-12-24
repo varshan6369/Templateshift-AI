@@ -9,18 +9,22 @@ import type {
 import { verifyUnitPrecision } from './precisionVerifier.ts';
 import { isUnitEditable } from './editControls.ts';
 
+const WORD = /[\p{L}\p{M}\p{N}_]/u.source;
+const ALNUM = /[\p{L}\p{N}_]/u.source;
+const WS = /\s+/.source;
+
 function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return value.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
 }
 
 function buildTermRegex(term: string): RegExp {
   const trimmed = term.trim();
-  const escaped = escapeRegex(trimmed).replace(/\s+/g, '\\s+');
-  const prefix = /^[\p{L}\p{M}\p{N}_]/u.test(trimmed) ? '(?<![\\p{L}\\p{M}\\p{N}_])' : '';
+  const escaped = escapeRegex(trimmed).replace(/\s+/g, WS);
+  const prefix = /^[\p{L}\p{M}\p{N}_]/u.test(trimmed) ? `(?<!${WORD})` : '';
   const suffix = /[\p{L}\p{M}\p{N}_]$/u.test(trimmed)
-    ? '(?![\\p{L}\\p{M}\\p{N}_])'
+    ? `(?!${WORD})`
     : /[+#]$/u.test(trimmed)
-      ? '(?![\\p{L}\\p{N}_])'
+      ? `(?!${ALNUM})`
       : '';
   return new RegExp(`${prefix}${escaped}${suffix}`, 'giu');
 }

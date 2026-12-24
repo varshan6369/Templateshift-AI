@@ -2258,8 +2258,8 @@ test('auditDocument uses Unicode-aware word boundaries and extracts the regex-ma
         pageNumber: 1,
         sectionId: 's1',
         kind: 'paragraph',
-        text: 'Reported eye\u00A0\u00A0strain in C++20 only (decoy), plus $100+? and Dr. A. [2024].',
-        wordCount: 10,
+        text: 'Reported eye\u00A0\u00A0strain in C++20 and C++ish only (decoy), plus $100+? and Dr. A. [2024] and Smith et al. (2018.',
+        wordCount: 14,
         locked: false,
       },
       {
@@ -2268,8 +2268,8 @@ test('auditDocument uses Unicode-aware word boundaries and extracts the regex-ma
         pageNumber: 1,
         sectionId: 's1',
         kind: 'paragraph',
-        text: 'Compiled cleanly in C++.',
-        wordCount: 4,
+        text: 'Compiled cleanly in C++. Guided by Dr.   Meenakshi   Sundaram.',
+        wordCount: 9,
         locked: false,
       },
     ],
@@ -2281,10 +2281,22 @@ test('auditDocument uses Unicode-aware word boundaries and extracts the regex-ma
       { id: 'w2', term: 'C++', category: 'keyword', active: true },
       { id: 'w3', term: '$100+?', category: 'keyword', active: true },
       { id: 'w4', term: 'Dr. A. [2024]', category: 'keyword', active: true },
+      { id: 'w5', term: 'Smith et al. (2018', category: 'keyword', active: true },
+    ],
+    lockedEntities: [
+      { id: 'l1', value: 'Dr. Meenakshi Sundaram', category: 'person_guide', locked: true },
     ],
   }, {});
   const hits = edgeRes.leakages.map((l) => `${l.unitId}:${l.term}`).sort();
-  assert.deepEqual(hits, ['e1:$100+?', 'e1:Dr. A. [2024]', 'e1:eye strain', 'e2:C++']);
+  assert.deepEqual(hits, [
+    'e1:$100+?',
+    'e1:Dr. A. [2024]',
+    'e1:Smith et al. (2018',
+    'e1:eye strain',
+    'e2:C++',
+  ]);
+  assert.equal(edgeRes.entityChecks[0].present, true);
+  assert.equal(edgeRes.entityChecks[0].occurrencesOriginal, 1);
 });
 
 
