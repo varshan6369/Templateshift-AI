@@ -15,10 +15,14 @@ function escapeRegex(value: string): string {
 
 function buildTermRegex(term: string): RegExp {
   const trimmed = term.trim();
-  const escaped = escapeRegex(trimmed);
-  const prefix = /^[A-Za-z0-9]/.test(trimmed) ? '\\b' : '';
-  const suffix = /[A-Za-z0-9]$/.test(trimmed) ? '\\b' : '';
-  return new RegExp(`${prefix}${escaped}${suffix}`, 'gi');
+  const escaped = escapeRegex(trimmed).replace(/\s+/g, '\\s+');
+  const prefix = /^[\p{L}\p{M}\p{N}_]/u.test(trimmed) ? '(?<![\\p{L}\\p{M}\\p{N}_])' : '';
+  const suffix = /[\p{L}\p{M}\p{N}_]$/u.test(trimmed)
+    ? '(?![\\p{L}\\p{M}\\p{N}_])'
+    : /[+#]$/u.test(trimmed)
+      ? '(?![\\p{L}\\p{N}_])'
+      : '';
+  return new RegExp(`${prefix}${escaped}${suffix}`, 'giu');
 }
 
 export function findLeakedBannedTerms(text: string, bannedTerms: string[]): string[] {

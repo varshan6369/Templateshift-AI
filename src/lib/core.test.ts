@@ -2176,6 +2176,117 @@ test('extractNumericTokens strips trailing punctuation and avoids overlapping pe
   assert.equal(summary.flaggedCount, 0);
 });
 
+test('auditDocument uses Unicode-aware word boundaries and extracts the regex-matched snippet', () => {
+  const tpl: TemplateDocument = {
+    id: 't-uni-audit',
+    fileName: 'uni.docx',
+    format: 'docx',
+    fileSizeBytes: 100,
+    pageCount: 1,
+    units: [
+      {
+        id: 'u1',
+        sourceFile: 'word/document.xml',
+        pageNumber: 1,
+        sectionId: 's1',
+        kind: 'paragraph',
+        text: 'General education research programs cover many broad campus initiatives across the entire region; later in the paragraph a standalone cat appeared.',
+        wordCount: 20,
+        locked: false,
+      },
+      {
+        id: 'u2',
+        sourceFile: 'word/document.xml',
+        pageNumber: 1,
+        sectionId: 's1',
+        kind: 'paragraph',
+        text: 'கிட்டப்பார்வை மற்றும் கண் சோர்வு ஆய்வு',
+        wordCount: 5,
+        locked: false,
+      },
+    ],
+    sections: [
+      {
+        id: 's1',
+        title: 'Chapter 1',
+        kind: 'chapter',
+        pageStart: 1,
+        pageEnd: 1,
+        unitIds: ['u1', 'u2'],
+        wordCount: 25,
+        status: 'done',
+      },
+    ],
+    tables: [],
+    assets: [],
+    quickDetectedNames: [],
+    headerPreview: [],
+    footerPreview: [],
+    uploadedAt: new Date().toISOString(),
+  };
+
+  const manifest: PreservationManifest = {
+    oldTopicSummary: 'Boundary test',
+    bannedTerms: [
+      { id: 'b1', term: 'cat', category: 'keyword', active: true },
+      { id: 'b2', term: 'கிட்டப்பார்வை', category: 'keyword', active: true },
+    ],
+    lockedEntities: [],
+    placeholdersNeeded: [],
+    keepExactNamesLocked: true,
+    generatedAt: new Date().toISOString(),
+    sourceModel: 'test',
+  };
+
+  const res = auditDocument(tpl, manifest, {});
+  assert.equal(res.leakages.length, 2);
+  const catLeak = res.leakages.find((l) => l.term === 'cat');
+  assert.ok(catLeak);
+  assert.ok(catLeak.snippet.includes('standalone cat appeared'), `Unexpected snippet: ${catLeak.snippet}`);
+  assert.ok(!catLeak.snippet.includes('education'), `Snippet should not target substring in education: ${catLeak.snippet}`);
+  const taLeak = res.leakages.find((l) => l.term === 'கிட்டப்பார்வை');
+  assert.ok(taLeak);
+
+  // Verify flexible whitespace, trailing +/# guard, and metacharacter escaping
+  const edgeTpl: TemplateDocument = {
+    ...tpl,
+    id: 't-edge-audit',
+    units: [
+      {
+        id: 'e1',
+        sourceFile: 'word/document.xml',
+        pageNumber: 1,
+        sectionId: 's1',
+        kind: 'paragraph',
+        text: 'Reported eye\u00A0\u00A0strain in C++20 only (decoy), plus $100+? and Dr. A. [2024].',
+        wordCount: 10,
+        locked: false,
+      },
+      {
+        id: 'e2',
+        sourceFile: 'word/document.xml',
+        pageNumber: 1,
+        sectionId: 's1',
+        kind: 'paragraph',
+        text: 'Compiled cleanly in C++.',
+        wordCount: 4,
+        locked: false,
+      },
+    ],
+  };
+  const edgeRes = auditDocument(edgeTpl, {
+    ...manifest,
+    bannedTerms: [
+      { id: 'w1', term: 'eye strain', category: 'keyword', active: true },
+      { id: 'w2', term: 'C++', category: 'keyword', active: true },
+      { id: 'w3', term: '$100+?', category: 'keyword', active: true },
+      { id: 'w4', term: 'Dr. A. [2024]', category: 'keyword', active: true },
+    ],
+  }, {});
+  const hits = edgeRes.leakages.map((l) => `${l.unitId}:${l.term}`).sort();
+  assert.deepEqual(hits, ['e1:$100+?', 'e1:Dr. A. [2024]', 'e1:eye strain', 'e2:C++']);
+});
+
 
 
 

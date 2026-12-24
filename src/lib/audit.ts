@@ -18,10 +18,14 @@ function escapeRegex(value: string): string {
 
 function buildTermRegex(term: string): RegExp {
   const trimmed = term.trim();
-  const escaped = escapeRegex(trimmed);
-  const prefix = /^[A-Za-z0-9]/.test(trimmed) ? '\\b' : '';
-  const suffix = /[A-Za-z0-9]$/.test(trimmed) ? '\\b' : '';
-  return new RegExp(`${prefix}${escaped}${suffix}`, 'gi');
+  const escaped = escapeRegex(trimmed).replace(/\s+/g, '\\s+');
+  const prefix = /^[\p{L}\p{M}\p{N}_]/u.test(trimmed) ? '(?<![\\p{L}\\p{M}\\p{N}_])' : '';
+  const suffix = /[\p{L}\p{M}\p{N}_]$/u.test(trimmed)
+    ? '(?![\\p{L}\\p{M}\\p{N}_])'
+    : /[+#]$/u.test(trimmed)
+      ? '(?![\\p{L}\\p{N}_])'
+      : '';
+  return new RegExp(`${prefix}${escaped}${suffix}`, 'giu');
 }
 
 function countOccurrences(haystack: string, needle: string): number {
@@ -33,11 +37,15 @@ function countOccurrences(haystack: string, needle: string): number {
 }
 
 function extractSnippet(text: string, term: string, maxLen = 140): string {
-  const lower = text.toLowerCase();
-  const idx = lower.indexOf(term.trim().toLowerCase());
+  const trimmed = term.trim();
+  if (!trimmed) return text.slice(0, maxLen);
+  const regex = buildTermRegex(trimmed);
+  const match = regex.exec(text);
+  const idx = match ? match.index : text.toLowerCase().indexOf(trimmed.toLowerCase());
+  const matchLen = match ? match[0].length : trimmed.length;
   if (idx === -1) return text.slice(0, maxLen);
   const start = Math.max(0, idx - 45);
-  const end = Math.min(text.length, idx + term.length + 65);
+  const end = Math.min(text.length, idx + matchLen + 65);
   const prefix = start > 0 ? '…' : '';
   const suffix = end < text.length ? '…' : '';
   return `${prefix}${text.slice(start, end).trim()}${suffix}`;
