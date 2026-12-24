@@ -5,7 +5,8 @@ Lossless academic document adaptation for university and PhD students, research 
 ## Key Features
 
 - **Lossless DOCX XML Patching**: Edits only `<w:t>` text runs inside `word/document.xml` (and optional headers/footers) while keeping `word/media/*`, `word/styles.xml`, themes, margins, and drawings byte-for-byte intact. Also supports PDF template import with rebuilt A4 DOCX export.
-- **Preservation Lock Manifest & Leakage Audit**: Detects institutional names, degrees, guides, authors, certificates, and old-topic terms. Runs live word-boundary regex audits (`src/lib/audit.ts`) to flag any surviving old-topic words before export.
+- **Preservation Lock Manifest & Editability Controls**: Detects institutional names, degrees, guides, authors, certificates, and old-topic terms. Includes global content-type toggles, numeric/citation verbatim safeguards, exact frozen-phrase rules, bulk section locks, and per-unit Lock/Unlock controls persisted across sessions. Runs live word-boundary regex audits (`src/lib/audit.ts`) on parsed `word/document.xml`, header, and footer units to flag surviving old-topic words in rewritten sections (footnotes, endnotes, and text inside graphics are not currently parsed). Batch rewriting runs a deterministic precision check and makes up to one conditional extra AI call per batch only when units fail validation (dropped locked entity, leaked term, script loss, or ungrounded figure/citation).
+- **Multi-Provider AI Router & Smart Fallback**: Supports Google Gemini, Groq, OpenRouter, OpenAI, Anthropic Claude, local self-hosted endpoints (Ollama / LM Studio / vLLM), and custom OpenAI-compatible URLs configured strictly via server environment variables. Default **Smart Health & Latency** routing tracks EWMA latency, failure penalties, and exponential cooldowns to skip failing or slow providers automatically (also supports Priority, Cost-First, and Round-Robin).
 - **Evidence Sheet & Live Citation Verification**: Builds grounded Evidence Cards from uploaded papers (PDF/DOCX/TXT) or live search, verifies DOIs/PMIDs directly against Crossref and PubMed E-utilities, checks in-text citation consistency, renumbers citations across chapters (Vancouver/IEEE/APA), and exports BibTeX (`.bib`) and RIS (`.ris`).
 - **Real-Time Similarity & External Report Tracking**: Highlights matched n-gram phrases inline (excluding quotes and bibliography), offers one-click academic paraphrasing on flagged units, and imports/tracks Turnitin or Copyleaks summary metrics.
 - **University Manifest Library & Batch Queue**: Saves anonymized structural lock blueprints (personal names stripped automatically) for reuse across departments, and supports queuing up to 10 thesis sessions for sequential processing.
@@ -15,8 +16,8 @@ Lossless academic document adaptation for university and PhD students, research 
 ## Architecture
 
 - **Frontend (`src/`)**: React 19, Vite, TypeScript, Tailwind CSS v4, JSZip, Mammoth, pdfjs-dist, and `docx` for rebuilt A4 exports.
-- **Backend (`server.ts`)**: Express server serving the Vite app in dev / `dist/` in production, keeping Gemini API keys strictly server-side, rotating across optional fallback keys and models on quota errors, and proxying PubMed/Crossref lookups.
-- **Security & Validation (`src/lib/serverGuards.ts`)**: Sliding-window per-IP rate limiting, strict request payload caps, JSON parse/size error handling, and safe response headers.
+- **Backend (`server.ts`)**: Express server serving the Vite app in dev / `dist/` in production with cache-control headers and graceful `SIGTERM`/`SIGINT` shutdown, keeping all AI provider keys strictly server-side, routing across configured providers with health/latency failover, and proxying PubMed/Crossref lookups.
+- **Security & Validation (`src/lib/serverGuards.ts`)**: Sliding-window per-IP rate limiting, strict request payload caps, JSON parse/size error handling, provider ID validation, and safe response headers.
 
 ## Quick Start
 
@@ -24,7 +25,7 @@ Lossless academic document adaptation for university and PhD students, research 
 
 - Node.js 22+
 - npm 10+
-- A Gemini API key from Google AI Studio (separate GCP projects are recommended if configuring fallback keys, since quotas apply per project)
+- At least one server-side AI provider configured (e.g., `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `LOCAL_AI_BASE_URL`, or `CUSTOM_AI_BASE_URL`). For Gemini fallback keys, separate GCP projects are recommended since quotas apply per project.
 
 ### Setup
 
@@ -34,14 +35,18 @@ Lossless academic document adaptation for university and PhD students, research 
    npm install
    ```
 
-2. Copy `.env.example` to `.env` (or `.env.local`) and set your server-side key:
+2. Copy `.env.example` to `.env` (or `.env.local`) and configure one or more server-side providers:
 
    ```env
    GEMINI_API_KEY="your-primary-gemini-api-key"
 
-   # Optional fallback keys (comma-separated or single fallback variable):
-   # GEMINI_API_KEY_FALLBACK="your-secondary-project-key"
-   # GEMINI_API_KEYS="key-project-1,key-project-2"
+   # Optional additional providers for smart health/latency fallback:
+   # GROQ_API_KEY=""
+   # OPENROUTER_API_KEY=""
+   # OPENAI_API_KEY=""
+   # ANTHROPIC_API_KEY=""
+   # LOCAL_AI_BASE_URL="http://localhost:11434/v1"
+   # CUSTOM_AI_BASE_URL="https://api.example.com/v1"
    ```
 
 3. Start the development server:
@@ -81,10 +86,11 @@ The server listens on `PORT` (default `3000`).
 
 ## Troubleshooting
 
-- **Health check**: Visit `GET /api/health` to confirm `{ "ok": true, "configured": true, "keyCount": ..., "healthyModelCount": ... }`.
+- **Health check**: Visit `GET /api/health` to confirm `{ "ok": true, "configured": true, "providerCount": ..., "configuredProviders": [...], "keyCount": ..., "healthyModelCount": ... }`.
+- **Provider status**: Visit `GET /api/ai/providers` to inspect configured provider hints, latency EWMA, and cooldown status without exposing any API keys.
 - **Rate limit (HTTP `429`)**: Wait for the `Retry-After` interval indicated in the response before retrying.
 - **Payload too large (HTTP `413`)**: Keep individual JSON API requests under `10 MB`; trim excessively large reference excerpts or split large thesis chapters into smaller batches.
-- **Missing or invalid key (HTTP `401`)**: Verify `GEMINI_API_KEY` is set in `.env` or your hosting platform's secrets panel and restart the server.
+- **Missing or invalid key (HTTP `401`)**: Verify your provider env vars (see `.env.example`) are set in `.env` or your hosting platform's secrets panel and restart the server.
 
 ## License
 

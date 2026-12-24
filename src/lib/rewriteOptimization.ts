@@ -1,4 +1,5 @@
 import type {
+  EditPolicy,
   EvidenceCard,
   LockedEntity,
   ReferenceFile,
@@ -6,6 +7,7 @@ import type {
   TextUnit,
 } from '../types/workspace';
 import { verifyUnitPrecision } from './precisionVerifier.ts';
+import { isUnitEditable } from './editControls.ts';
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -358,11 +360,14 @@ export function packSectionsIntoRewriteJobs(
   isLexical: (text: string) => boolean,
   maxJobUnits = 32,
   maxJobChars = 16_000,
-  smallSectionUnitThreshold = 14
+  smallSectionUnitThreshold = 14,
+  editPolicy?: EditPolicy | null
 ): PackedSectionRewriteJob[] {
+  const secById = new Map(pendingSections.map((s) => [s.id, s]));
   const unitsBySection = new Map<string, TextUnit[]>();
   for (const u of allUnits) {
-    if (u.locked || !isLexical(u.text)) continue;
+    const sec = secById.get(u.sectionId);
+    if (!isUnitEditable(u, sec, editPolicy) || !isLexical(u.text)) continue;
     const arr = unitsBySection.get(u.sectionId) ?? [];
     arr.push(u);
     unitsBySection.set(u.sectionId, arr);

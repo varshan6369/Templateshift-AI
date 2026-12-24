@@ -9,7 +9,28 @@ import {
   unescapeXmlText,
 } from './docxXml';
 import { annotateDiffText, computeWordDiff } from './diff';
-import { verifyDocumentPrecision, verifyUnitPrecision } from './precisionVerifier';
+import {
+  extractNumericTokens,
+  verifyDocumentPrecision,
+  verifyUnitPrecision,
+} from './precisionVerifier';
+import {
+  ALL_PROVIDER_IDS,
+  buildOpenAiChatUrl,
+  computeProviderCooldownMs,
+  extractJsonText,
+  normalizeRoutingPreferences,
+  rankProvidersForRequest,
+  updateProviderHealth,
+} from './aiRouter';
+import {
+  applyBulkSectionLock,
+  applyBulkUnitLockInSection,
+  computeEditabilityStats,
+  getUnitLockReason,
+  isUnitEditable,
+  normalizeEditPolicy,
+} from './editControls';
 import { auditDocument, chunkReferenceFiles, selectRelevantChunks } from './audit';
 import { buildRewriteBatches, buildSectionsFromUnits, isLexicalUnit } from './sectionBuilder';
 import {
@@ -17,6 +38,7 @@ import {
   packSectionsIntoRewriteJobs,
   selectRelevantPromptContext,
 } from './rewriteOptimization';
+import { computeDocumentSummary, formatReadingTime } from './documentStats';
 import {
   classifyVisualAsset,
   pickClosestAspectRatio,
@@ -66,7 +88,13 @@ import {
   validateParaphrasePayload,
   validateRewritePayload,
 } from './serverGuards';
-import type { EvidenceCard, PreservationManifest, ReferenceFile, TemplateDocument } from '../types/workspace';
+import type {
+  EvidenceCard,
+  PreservationManifest,
+  ReferenceFile,
+  TemplateDocument,
+  TemplateSection,
+} from '../types/workspace';
 
 test('escapeXmlText and unescapeXmlText round-trip XML special chars', () => {
   const original = `Dr. A & B <Study "2026"> 'exact'`;
@@ -1938,6 +1966,214 @@ test('packSectionsIntoRewriteJobs merges compact editable sections while isolati
   assert.deepEqual(jobs[1].sectionIds, ['s-lock']);
   assert.deepEqual(jobs[2].sectionIds, ['s-prim']);
   assert.deepEqual(jobs[3].sectionIds, ['s-big']);
+});
+
+test('computeDocumentSummary and formatReadingTime compute accurate counts, deltas, and locked-unit handling', () => {
+  assert.equal(formatReadingTime(0), '0 min');
+  assert.equal(formatReadingTime(45), '< 1 min');
+  assert.equal(formatReadingTime(200), '1 min');
+  assert.equal(formatReadingTime(401), '3 min');
+  assert.equal(formatReadingTime(12_000), '1 hr');
+  assert.equal(formatReadingTime(13_000), '1 hr 5 min');
+
+  const tpl = {
+    units: [
+      { id: 'u1', sourceFile: 'word/document.xml', pageNumber: 1, sectionId: 's1', kind: 'paragraph' as const, text: 'One two three four five.', wordCount: 5 },
+      { id: 'u2', sourceFile: 'word/document.xml', pageNumber: 1, sectionId: 's1', kind: 'paragraph' as const, text: 'Alpha beta gamma delta.', wordCount: 4, locked: true },
+      { id: 'u3', sourceFile: 'word/document.xml', pageNumber: 1, sectionId: 's1', kind: 'paragraph' as const, text: 'Original short note.', wordCount: 3 },
+    ],
+  };
+
+  const untouched = computeDocumentSummary(tpl, {});
+  assert.equal(untouched.totalWords, 12);
+  assert.equal(untouched.originalWords, 12);
+  assert.equal(untouched.wordDelta, 0);
+  assert.equal(untouched.totalUnits, 3);
+  assert.equal(untouched.modifiedUnits, 0);
+  assert.equal(untouched.modifiedPercent, 0);
+  assert.equal(untouched.estimatedReadingMinutes, 1);
+  assert.equal(untouched.readingTimeLabel, '< 1 min');
+
+  const edited = computeDocumentSummary(tpl, {
+    u1: 'One two three four five six seven eight.', // +3 words, modified
+    u2: 'Should be ignored because unit is locked.', // locked -> ignored
+    u3: 'Original short note.', // identical -> not modified
+  });
+  assert.equal(edited.totalWords, 15);
+  assert.equal(edited.originalWords, 12);
+  assert.equal(edited.wordDelta, 3);
+  assert.equal(edited.modifiedUnits, 1);
+  assert.equal(edited.modifiedPercent, 33);
+});
+
+test('aiRouter ranks providers by smart health/latency, priority, cost, and round-robin', () => {
+  const now = 1_000_000;
+  const prefs = normalizeRoutingPreferences({
+    strategy: 'smart',
+    providerOrder: ['openai', 'gemini', 'groq', 'local'],
+    disabledProviders: ['openrouter'],
+  });
+  assert.equal(prefs.providerOrder.length, ALL_PROVIDER_IDS.length);
+  assert.equal(prefs.providerOrder[0], 'openai');
+
+  // Health updates with EWMA and streak reset
+  const slowOpenAi = updateProviderHealth(undefined, { ok: true, latencyMs: 3200, now });
+  const fastGroq = updateProviderHealth(undefined, { ok: true, latencyMs: 260, now });
+  const fasterGroq = updateProviderHealth(fastGroq, { ok: true, latencyMs: 300, now });
+  assert.equal(fasterGroq.ewmaLatencyMs, 274);
+  const coolingGemini = updateProviderHealth(undefined, {
+    ok: false,
+    err: new Error('429 rate limit exceeded'),
+    now,
+  });
+  assert.ok(coolingGemini.cooldownUntil > now);
+  const recoveredGemini = updateProviderHealth(coolingGemini, { ok: true, latencyMs: 500, now: now + 5000 });
+  assert.equal(recoveredGemini.consecutiveFailures, 0);
+  assert.equal(recoveredGemini.cooldownUntil, 0);
+
+  // Smart skips cooling Gemini and prefers fast Groq over slow OpenAI
+  const smartOrder = rankProvidersForRequest({
+    configuredIds: ['openai', 'gemini', 'groq', 'openrouter'],
+    healthById: { openai: slowOpenAi, groq: fasterGroq, gemini: coolingGemini },
+    routing: prefs,
+    now,
+  });
+  assert.deepEqual(smartOrder, ['groq', 'openai']);
+
+  // Priority keeps user order (skipping disabled openrouter & cooling gemini)
+  const priorityOrder = rankProvidersForRequest({
+    configuredIds: ['openai', 'gemini', 'groq', 'openrouter'],
+    healthById: { openai: slowOpenAi, groq: fasterGroq, gemini: coolingGemini },
+    routing: { ...prefs, strategy: 'priority' },
+    now,
+  });
+  assert.deepEqual(priorityOrder, ['openai', 'groq']);
+
+  // Cost puts local ahead of gemini/groq/openai
+  const costOrder = rankProvidersForRequest({
+    configuredIds: ['openai', 'gemini', 'groq', 'local'],
+    healthById: {},
+    routing: { ...prefs, strategy: 'cost' },
+    now,
+  });
+  assert.equal(costOrder[0], 'local');
+  assert.equal(costOrder[costOrder.length - 1], 'openai');
+
+  // Round-robin rotates cleanly
+  const rr0 = rankProvidersForRequest({
+    configuredIds: ['openai', 'gemini', 'groq'],
+    healthById: {},
+    routing: { ...prefs, strategy: 'round_robin' },
+    roundRobinCursor: 1,
+    now,
+  });
+  assert.deepEqual(rr0, ['gemini', 'groq', 'openai']);
+
+  // Exponential cooldown backoff and helpers
+  assert.ok(computeProviderCooldownMs('rate_limit', 2) > computeProviderCooldownMs('rate_limit', 1));
+  assert.equal(computeProviderCooldownMs('bad_request', 3), 0);
+  assert.equal(buildOpenAiChatUrl('http://localhost:11434'), 'http://localhost:11434/v1/chat/completions');
+  assert.equal(buildOpenAiChatUrl('https://api.groq.com/openai/v1/'), 'https://api.groq.com/openai/v1/chat/completions');
+  assert.equal(extractJsonText('Sure! ```json\n{"ok":true}\n```'), '{"ok":true}');
+});
+
+test('editControls enforces lock reasons, frozen phrases, editability stats, and bulk locks', () => {
+  const policy = normalizeEditPolicy({
+    allowedUnitKinds: { table_cell: false, heading: false },
+    frozenPhrases: ['  Institutional Ethics Committee  ', ''],
+  });
+  assert.deepEqual(policy.frozenPhrases, ['Institutional Ethics Committee']);
+
+  const secOpen: TemplateSection = {
+    id: 's1',
+    title: 'Chapter 1',
+    kind: 'chapter',
+    pageStart: 1,
+    pageEnd: 1,
+    unitIds: ['u1', 'u2', 'u3', 'u4', 'u5'],
+    wordCount: 25,
+    status: 'pending',
+  };
+  const secLocked = {
+    ...secOpen,
+    id: 's2',
+    title: 'References',
+    kind: 'references' as const,
+    unitIds: ['u6'],
+    keepOriginalUnchanged: true,
+  };
+
+  const units = [
+    { id: 'u1', sourceFile: 'word/document.xml', pageNumber: 1, sectionId: 's1', kind: 'paragraph' as const, text: 'Editable body text.', wordCount: 3, locked: false },
+    { id: 'u2', sourceFile: 'word/document.xml', pageNumber: 1, sectionId: 's1', kind: 'paragraph' as const, text: 'Manually locked.', wordCount: 2, locked: true },
+    { id: 'u3', sourceFile: 'word/document.xml', pageNumber: 1, sectionId: 's1', kind: 'heading' as const, text: 'Section Heading', wordCount: 2, locked: false },
+    { id: 'u4', sourceFile: 'word/document.xml', pageNumber: 1, sectionId: 's1', kind: 'table_cell' as const, text: '42.5%', wordCount: 1, locked: false },
+    { id: 'u5', sourceFile: 'word/document.xml', pageNumber: 1, sectionId: 's1', kind: 'paragraph' as const, text: 'Approved by institutional ethics committee board.', wordCount: 6, locked: false },
+    { id: 'u6', sourceFile: 'word/document.xml', pageNumber: 2, sectionId: 's2', kind: 'paragraph' as const, text: 'Smith (2024).', wordCount: 2, locked: false },
+  ];
+
+  assert.equal(isUnitEditable(units[0], secOpen, policy), true);
+  assert.equal(getUnitLockReason(units[1], secOpen, policy), 'unit_locked');
+  assert.equal(getUnitLockReason(units[2], secOpen, policy), 'kind_disabled');
+  assert.equal(getUnitLockReason(units[3], secOpen, policy), 'kind_disabled');
+  assert.equal(getUnitLockReason(units[4], secOpen, policy), 'frozen_phrase');
+  assert.equal(getUnitLockReason(units[5], secLocked, policy), 'section_locked');
+
+  const stats = computeEditabilityStats({ units, sections: [secOpen, secLocked] }, policy);
+  assert.equal(stats.totalUnits, 6);
+  assert.equal(stats.editableUnits, 1);
+  assert.equal(stats.lockedUnits, 5);
+  assert.equal(stats.editableSectionsCount, 1);
+
+  const lockedRefs = applyBulkSectionLock([secOpen, { ...secLocked, keepOriginalUnchanged: false }], 'lock_references');
+  assert.equal(lockedRefs[0].keepOriginalUnchanged, undefined);
+  assert.equal(lockedRefs[1].keepOriginalUnchanged, true);
+
+  const numsLocked = applyBulkUnitLockInSection(units, 's1', 'lock_numbers_only');
+  assert.equal(numsLocked.find((u) => u.id === 'u4')?.locked, true);
+  assert.equal(numsLocked.find((u) => u.id === 'u1')?.locked, false);
+});
+
+test('extractNumericTokens strips trailing punctuation and avoids overlapping percentage duplicates, and verifyDocumentPrecision respects editPolicy', () => {
+  const tokens = extractNumericTokens('reporting 92.4% ergonomic strain (n = 450, p = 0.001) and 14.2;');
+  assert.ok(tokens.includes('92.4%'));
+  assert.ok(!tokens.includes('92.4'), 'Should not emit overlapping decimal when already part of 92.4%');
+  assert.ok(tokens.some((t) => t.replace(/\s+/g, '') === 'n=450'), `Expected clean n=450 token, got ${JSON.stringify(tokens)}`);
+  assert.ok(!tokens.some((t) => t.endsWith(',') || t.endsWith(';')));
+  assert.ok(tokens.some((t) => t.replace(/\s+/g, '') === 'p=0.001'));
+  assert.ok(tokens.includes('14.2'));
+
+  const tpl: TemplateDocument = {
+    id: 't-pol',
+    fileName: 'pol.docx',
+    format: 'docx',
+    fileSizeBytes: 100,
+    pageCount: 1,
+    units: [
+      { id: 'u-tbl', sourceFile: 'word/document.xml', pageNumber: 1, sectionId: 's1', kind: 'table_cell', text: '92.4%', wordCount: 1, locked: false },
+      { id: 'u-par', sourceFile: 'word/document.xml', pageNumber: 1, sectionId: 's1', kind: 'paragraph', text: 'Baseline text.', wordCount: 2, locked: false },
+    ],
+    sections: [
+      { id: 's1', title: 'Chapter 1', kind: 'chapter', pageStart: 1, pageEnd: 1, unitIds: ['u-tbl', 'u-par'], wordCount: 3, status: 'done' },
+    ],
+    tables: [],
+    assets: [],
+    quickDetectedNames: [],
+    headerPreview: [],
+    footerPreview: [],
+    uploadedAt: new Date().toISOString(),
+  };
+
+  const lockTables = normalizeEditPolicy({ allowedUnitKinds: { table_cell: false } });
+  const summary = verifyDocumentPrecision(
+    tpl,
+    null,
+    { 'u-tbl': 'Reporting 92.4% ungrounded [99]', 'u-par': 'Still clean text.' },
+    [],
+    [],
+    lockTables
+  );
+  assert.equal(summary.flaggedCount, 0);
 });
 
 

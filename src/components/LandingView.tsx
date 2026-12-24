@@ -32,7 +32,7 @@ const WORKFLOW_STEPS = [
     number: '04.',
     title: 'Audit, Cite & Export',
     description:
-      'Verify zero surviving old-topic words, renumber citations across chapters, review inline similarity highlights, and export lossless DOCX plus supervisor diff HTML.',
+      'Audit rewritten sections for surviving old-topic terms, renumber citations across chapters, review inline similarity highlights, and export lossless DOCX plus supervisor diff HTML.',
   },
 ];
 
@@ -43,9 +43,9 @@ const SAFEGUARDS = [
       'Only targeted text runs change inside word/document.xml. Embedded crests, signatures, themes, page sizes, and styles.xml remain intact.',
   },
   {
-    title: 'Strict leakage & word-boundary audit',
+    title: 'Leakage & word-boundary audit (rewritten scope)',
     description:
-      'Every banned old-topic term is checked with escaped regex word boundaries so you confirm zero leftover terminology before downloading.',
+      'Banned old-topic terms are checked with escaped regex word boundaries across parsed body text, headers, and footers (footnotes, endnotes, and graphics are not scanned).',
   },
   {
     title: 'Automatic DOCX metadata scrubbing',

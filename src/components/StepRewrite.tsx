@@ -13,11 +13,20 @@ import {
 } from 'lucide-react';
 import type {
   DocumentPrecisionSummary,
+  EditPolicy,
   LogEntry,
   SensitiveAction,
   TemplateDocument,
   TemplateSection,
 } from '../types/workspace';
+import {
+  ALL_UNIT_KINDS,
+  UNIT_KIND_LABELS,
+  computeEditabilityStats,
+  isUnitEditable,
+  type BulkSectionLockPreset,
+} from '../lib/editControls';
+import { EditScopeControls } from './EditScopeControls';
 
 interface StepRewriteProps {
   template: TemplateDocument | null;
@@ -42,6 +51,9 @@ interface StepRewriteProps {
   onOpenBatchQueue?: () => void;
   batchQueueCount?: number;
   precisionSummary?: DocumentPrecisionSummary | null;
+  editPolicy?: EditPolicy;
+  onChangeEditPolicy?: (next: EditPolicy) => void;
+  onBulkSectionLock?: (preset: BulkSectionLockPreset) => void;
   onNext: () => void;
 }
 
@@ -68,9 +80,13 @@ export const StepRewrite: React.FC<StepRewriteProps> = ({
   onOpenBatchQueue,
   batchQueueCount = 0,
   precisionSummary = null,
+  editPolicy,
+  onChangeEditPolicy,
+  onBulkSectionLock,
   onNext,
 }) => {
   const [expandedDataId, setExpandedDataId] = useState<string | null>(null);
+  const [showEditControls, setShowEditControls] = useState(false);
 
   if (!template) {
     return (
@@ -248,11 +264,90 @@ export const StepRewrite: React.FC<StepRewriteProps> = ({
         </div>
       </div>
 
+      {/* Compact Edit Scope Summary Bar */}
+      {editPolicy && (() => {
+        const editStats = computeEditabilityStats(template, editPolicy);
+        const disabledKinds = ALL_UNIT_KINDS.filter((k) => !editPolicy.allowedUnitKinds[k]);
+        return (
+          <div className="space-y-3">
+            <div className="p-4 rounded-xl bg-white border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+              <div className="space-y-0.5">
+                <div className="font-semibold text-slate-900">
+                  Edit Scope: <span className="text-emerald-700 tabular-nums">{editStats.editableUnits} editable</span> ·{' '}
+                  <span className="text-slate-600 tabular-nums">{editStats.lockedUnits} locked</span> units
+                  <span className="text-slate-400 font-normal">
+                    {' '}({editStats.editableSectionsCount} editable / {editStats.lockedSectionsCount} locked sections)
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {disabledKinds.length > 0
+                    ? `Protected types: ${disabledKinds.map((k) => UNIT_KIND_LABELS[k]).join(', ')}`
+                    : 'All content types enabled for rewriting'}
+                  {editPolicy.frozenPhrases.length > 0
+                    ? ` · ${editPolicy.frozenPhrases.length} frozen phrase${editPolicy.frozenPhrases.length === 1 ? '' : 's'}`
+                    : ''}
+                  {editPolicy.preserveNumbersVerbatim ? ' · Numbers kept verbatim' : ''}
+                  {editPolicy.preserveCitationsVerbatim ? ' · Citations kept verbatim' : ''}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onBulkSectionLock && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onBulkSectionLock('lock_sensitive')}
+                      className="px-2.5 py-1.5 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-md hover:bg-amber-100 whitespace-nowrap"
+                    >
+                      Lock Sensitive
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onBulkSectionLock('lock_all')}
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      Lock All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onBulkSectionLock('unlock_all')}
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      Unlock All
+                    </button>
+                  </>
+                )}
+                {onChangeEditPolicy && (
+                  <button
+                    type="button"
+                    onClick={() => setShowEditControls((prev) => !prev)}
+                    className="px-2.5 py-1.5 text-xs font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-md hover:bg-indigo-100 whitespace-nowrap"
+                  >
+                    {showEditControls ? 'Hide Rules' : 'Adjust Edit Rules'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {showEditControls && onChangeEditPolicy && (
+              <EditScopeControls
+                policy={editPolicy}
+                stats={editStats}
+                onChangePolicy={onChangeEditPolicy}
+                compact
+              />
+            )}
+          </div>
+        );
+      })()}
+
       {/* Section List */}
       <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
         {template.sections.map((sec) => {
           const st = statusLabel(sec);
           const isDataOpen = expandedDataId === sec.id;
+          const secUnits = template.units.filter((u) => u.sectionId === sec.id);
+          const editableCount = secUnits.filter((u) => isUnitEditable(u, sec, editPolicy)).length;
+          const lockedCount = secUnits.length - editableCount;
 
           return (
             <div key={sec.id} className="p-5 space-y-3">
@@ -268,7 +363,7 @@ export const StepRewrite: React.FC<StepRewriteProps> = ({
                     <span>
                       {sec.kind.replace(/_/g, ' ')} · p.
                       {sec.pageStart === sec.pageEnd ? sec.pageStart : `${sec.pageStart}–${sec.pageEnd}`} ·{' '}
-                      {sec.unitIds.length} text units · {sec.wordCount.toLocaleString()} words
+                      {editableCount} editable{lockedCount > 0 ? ` / ${lockedCount} locked` : ''} · {sec.wordCount.toLocaleString()} words
                     </span>
                     {precisionSummary?.bySection[sec.id] &&
                       (precisionSummary.bySection[sec.id].verified > 0 ||
@@ -342,11 +437,22 @@ export const StepRewrite: React.FC<StepRewriteProps> = ({
                   <button
                     type="button"
                     onClick={() => onRewriteSingleSection(sec.id)}
-                    disabled={sec.status === 'processing' || isRunningAll || Boolean(sec.keepOriginalUnchanged)}
+                    disabled={
+                      sec.status === 'processing' ||
+                      isRunningAll ||
+                      Boolean(sec.keepOriginalUnchanged) ||
+                      editableCount === 0
+                    }
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-md hover:bg-indigo-100 disabled:opacity-50 whitespace-nowrap"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
-                    <span>{sec.status === 'done' ? 'Rewrite Again' : 'Write Section'}</span>
+                    <span>
+                      {editableCount === 0
+                        ? 'Kept Original'
+                        : sec.status === 'done'
+                        ? 'Rewrite Again'
+                        : 'Write Section'}
+                    </span>
                   </button>
                 </div>
               </div>

@@ -1,9 +1,12 @@
 import type {
   AccuracyMode,
+  AiProviderId,
+  AiRoutingPreferences,
   AvailableModelInfo,
   EvidenceCard,
   GroundingContext,
   PreservationManifest,
+  ProviderHealthSnapshot,
   ReferenceFile,
   RewriteMode,
   TemplateDocument,
@@ -15,6 +18,13 @@ export interface ApiOptions {
   model: string;
   accuracyMode: AccuracyMode;
   enableSearchGrounding: boolean;
+  routing?: AiRoutingPreferences;
+}
+
+let activeRoutingPreferences: AiRoutingPreferences | undefined;
+
+export function setActiveRoutingPreferences(routing?: AiRoutingPreferences): void {
+  activeRoutingPreferences = routing;
 }
 
 const DEFAULT_RETRY_DELAYS = [800, 1800];
@@ -113,6 +123,47 @@ async function postJsonWithRetry<T>(
   throw lastError ?? new Error('Unknown API error.');
 }
 
+export async function fetchAiProviders(): Promise<{
+  ok: boolean;
+  providers: ProviderHealthSnapshot[];
+}> {
+  const response = await fetch('/api/ai/providers', { method: 'GET' });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new ApiClientError(
+      typeof data?.error === 'string' ? data.error : `Failed to load AI providers (${response.status}).`,
+      response.status
+    );
+  }
+  return data as { ok: boolean; providers: ProviderHealthSnapshot[] };
+}
+
+export async function testAiProviders(
+  providerId?: AiProviderId,
+  model?: string
+): Promise<{
+  ok: boolean;
+  results: Array<{
+    id: AiProviderId;
+    ok: boolean;
+    latencyMs: number;
+    model?: string;
+    modelUsed?: string;
+    message: string;
+    error?: string;
+  }>;
+  providers: ProviderHealthSnapshot[];
+}> {
+  return postJsonWithRetry('/api/ai/test', { providerId, model });
+}
+
+export async function resetAiProviderHealth(): Promise<{
+  ok: boolean;
+  providers: ProviderHealthSnapshot[];
+}> {
+  return postJsonWithRetry('/api/ai/reset-health', {});
+}
+
 export async function testAndLoadModelsApi(model: string): Promise<{
   ok: boolean;
   model: string;
@@ -155,10 +206,13 @@ export async function generateManifestApi(
   const data = await postJsonWithRetry<{
     manifest: Omit<PreservationManifest, 'keepExactNamesLocked' | 'generatedAt' | 'sourceModel'>;
     modelUsed?: string;
+    providerUsed?: AiProviderId;
     fallbackNotice?: string;
+    attemptedProviders?: string[];
   }>('/api/gemini/manifest', {
     model: opts.model,
     accuracyMode: opts.accuracyMode,
+    routing: opts.routing ?? activeRoutingPreferences,
     fileName: template.fileName,
     newTopicTitle: topic.title,
     quickDetectedNames: template.quickDetectedNames,
@@ -185,7 +239,9 @@ export async function buildGroundingSummaryApi(
   grounding: GroundingContext;
   searchFallbackUsed?: boolean;
   modelUsed?: string;
+  providerUsed?: AiProviderId;
   fallbackNotice?: string;
+  attemptedProviders?: string[];
   note?: string;
 }> {
   const excerpts = references.map((r) => ({
@@ -198,12 +254,15 @@ export async function buildGroundingSummaryApi(
     grounding: Omit<GroundingContext, 'builtAt'>;
     searchFallbackUsed?: boolean;
     modelUsed?: string;
+    providerUsed?: AiProviderId;
     fallbackNotice?: string;
+    attemptedProviders?: string[];
     note?: string;
   }>('/api/gemini/grounding-summary', {
     model: opts.model,
     accuracyMode: opts.accuracyMode,
     enableSearchGrounding: opts.enableSearchGrounding,
+    routing: opts.routing ?? activeRoutingPreferences,
     topic,
     references: excerpts,
     searchMore: Boolean(options?.searchMore),
@@ -217,7 +276,9 @@ export async function buildGroundingSummaryApi(
     },
     searchFallbackUsed: data.searchFallbackUsed,
     modelUsed: data.modelUsed,
+    providerUsed: data.providerUsed,
     fallbackNotice: data.fallbackNotice,
+    attemptedProviders: data.attemptedProviders,
     note: data.note,
   };
 }
@@ -227,6 +288,7 @@ export async function rewriteSectionUnitsApi(
     model: string;
     accuracyMode: AccuracyMode;
     enableSearchGrounding: boolean;
+    routing?: AiRoutingPreferences;
     rewriteMode?: RewriteMode;
     sectionTitle: string;
     sectionKind: string;
@@ -244,15 +306,25 @@ export async function rewriteSectionUnitsApi(
   webSources?: Array<{ title: string; url: string }>;
   searchFallbackUsed?: boolean;
   modelUsed?: string;
+  providerUsed?: AiProviderId;
   fallbackNotice?: string;
+  attemptedProviders?: string[];
 }> {
-  return postJsonWithRetry('/api/gemini/rewrite-section', payload, signal);
+  return postJsonWithRetry(
+    '/api/gemini/rewrite-section',
+    {
+      ...payload,
+      routing: payload.routing ?? activeRoutingPreferences,
+    },
+    signal
+  );
 }
 
 export async function fixLeakageUnitsApi(payload: {
   model: string;
   accuracyMode: AccuracyMode;
   enableSearchGrounding: boolean;
+  routing?: AiRoutingPreferences;
   topic: TopicConfig;
   lockedEntities: string[];
   bannedTerms: string[];
@@ -263,21 +335,38 @@ export async function fixLeakageUnitsApi(payload: {
     wordCount: number;
     scriptHint?: string;
   }>;
-}): Promise<{ replacements: Record<string, string> }> {
-  return postJsonWithRetry('/api/gemini/fix-leakage', payload);
+}): Promise<{
+  replacements: Record<string, string>;
+  modelUsed?: string;
+  providerUsed?: AiProviderId;
+  fallbackNotice?: string;
+}> {
+  return postJsonWithRetry('/api/gemini/fix-leakage', {
+    ...payload,
+    routing: payload.routing ?? activeRoutingPreferences,
+  });
 }
 
 export async function paraphraseUnitApi(payload: {
   model: string;
   accuracyMode: AccuracyMode;
+  routing?: AiRoutingPreferences;
   topic: TopicConfig;
   lockedEntities: string[];
   currentText: string;
   matchedPhrases: string[];
   wordCount: number;
   scriptHint?: string;
-}): Promise<{ text: string; modelUsed?: string; fallbackNotice?: string }> {
-  return postJsonWithRetry('/api/gemini/paraphrase-unit', payload);
+}): Promise<{
+  text: string;
+  modelUsed?: string;
+  providerUsed?: AiProviderId;
+  fallbackNotice?: string;
+}> {
+  return postJsonWithRetry('/api/gemini/paraphrase-unit', {
+    ...payload,
+    routing: payload.routing ?? activeRoutingPreferences,
+  });
 }
 
 export interface CitationLookupResult {

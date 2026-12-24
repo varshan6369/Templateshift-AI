@@ -4,11 +4,13 @@ import type {
   AuditPlaceholderItem,
   AuditResult,
   AuditSensitiveWarning,
+  EditPolicy,
   EvidenceCard,
   PreservationManifest,
   ReferenceFile,
   TemplateDocument,
 } from '../types/workspace';
+import { isUnitEditable } from './editControls';
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -45,7 +47,8 @@ export function auditDocument(
   template: TemplateDocument,
   manifest: PreservationManifest | null,
   rewrittenTexts: Record<string, string>,
-  evidenceCards: EvidenceCard[] = []
+  evidenceCards: EvidenceCard[] = [],
+  editPolicy?: EditPolicy | null
 ): AuditResult {
   const sectionById = new Map(template.sections.map((s) => [s.id, s]));
   const leakages: AuditLeakageItem[] = [];
@@ -59,14 +62,17 @@ export function auditDocument(
     /\[Insert[^\]]*\]|\[Replace[^\]]*\]|\[Upload[^\]]*\]|\[Attach[^\]]*\]|\[Verify[^\]]*\]/i;
 
   for (const unit of template.units) {
+    const section = sectionById.get(unit.sectionId);
+    const sectionTitle = section?.title ?? 'Document';
+    const unitEditable = isUnitEditable(unit, section, editPolicy);
     const originalText = unit.text;
     const effectiveText =
-      !unit.locked && typeof rewrittenTexts[unit.id] === 'string'
+      unitEditable && typeof rewrittenTexts[unit.id] === 'string'
         ? rewrittenTexts[unit.id]
         : originalText;
 
     if (
-      !unit.locked &&
+      unitEditable &&
       typeof rewrittenTexts[unit.id] === 'string' &&
       rewrittenTexts[unit.id] !== originalText
     ) {
@@ -75,9 +81,6 @@ export function auditDocument(
 
     fullOriginal += `\n${originalText}`;
     fullRewritten += `\n${effectiveText}`;
-
-    const section = sectionById.get(unit.sectionId);
-    const sectionTitle = section?.title ?? 'Document';
 
     if (placeholderRegex.test(effectiveText)) {
       placeholders.push({
@@ -89,10 +92,7 @@ export function auditDocument(
       });
     }
 
-    if (manifest && !unit.locked) {
-      if (section?.keepOriginalUnchanged || (section?.sensitive && section.sensitiveAction === 'keep_original')) {
-        continue;
-      }
+    if (manifest && unitEditable) {
 
       for (const banned of manifest.bannedTerms) {
         if (!banned.active || banned.term.trim().length < 2) continue;

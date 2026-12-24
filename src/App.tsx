@@ -60,20 +60,36 @@ import { buildRewriteBatches, isLexicalUnit } from './lib/sectionBuilder';
 import {
   ApiClientError,
   buildGroundingSummaryApi,
+  fetchAiProviders,
   fixLeakageUnitsApi,
   generateManifestApi,
   paraphraseUnitApi,
+  resetAiProviderHealth,
   rewriteSectionUnitsApi,
+  setActiveRoutingPreferences,
+  testAiProviders,
   testAndLoadModelsApi,
 } from './lib/apiClient';
+import { normalizeRoutingPreferences } from './lib/aiRouter';
+import {
+  applyBulkSectionLock,
+  applyBulkUnitLockInSection,
+  isUnitEditable,
+  normalizeEditPolicy,
+  type BulkSectionLockPreset,
+  type BulkUnitLockMode,
+} from './lib/editControls';
 import type {
   AccuracyMode,
+  AiRoutingPreferences,
   AvailableModelInfo,
+  EditPolicy,
   EvidenceCard,
   ExternalSimilarityReport,
   GroundingContext,
   LogEntry,
   PreservationManifest,
+  ProviderHealthSnapshot,
   ReferenceFile,
   RewriteMode,
   SensitiveAction,
@@ -142,6 +158,17 @@ function triggerBlobDownload(blob: Blob, filename: string) {
 }
 
 const SESSION_DRAFT_KEY = 'templateshift_tab_draft_v1';
+const AI_ROUTING_STORAGE_KEY = 'templateshift_ai_routing_v1';
+
+function readInitialRoutingPreferences(): AiRoutingPreferences {
+  try {
+    const raw = window.localStorage.getItem(AI_ROUTING_STORAGE_KEY);
+    if (!raw) return normalizeRoutingPreferences();
+    return normalizeRoutingPreferences(JSON.parse(raw) as Partial<AiRoutingPreferences>);
+  } catch {
+    return normalizeRoutingPreferences();
+  }
+}
 
 interface StoredTabDraft {
   savedAt: string;
@@ -157,6 +184,7 @@ interface StoredTabDraft {
   manifest: PreservationManifest | null;
   grounding: GroundingContext | null;
   rewrittenTexts: Record<string, string>;
+  editPolicy?: EditPolicy;
   includeBibliography?: boolean;
   includeAiDisclosure?: boolean;
   externalSimilarityReport?: ExternalSimilarityReport | null;
@@ -220,6 +248,33 @@ export default function App() {
     message: string;
   }>({ state: 'idle', message: '' });
   const [serverKeyConfigured, setServerKeyConfigured] = useState<boolean | null>(null);
+  const [routingPreferences, setRoutingPreferences] = useState<AiRoutingPreferences>(() =>
+    typeof window !== 'undefined' ? readInitialRoutingPreferences() : normalizeRoutingPreferences()
+  );
+  const [providers, setProviders] = useState<ProviderHealthSnapshot[]>([]);
+  const [isTestingProviders, setIsTestingProviders] = useState(false);
+
+  useEffect(() => {
+    setActiveRoutingPreferences(routingPreferences);
+    try {
+      window.localStorage.setItem(AI_ROUTING_STORAGE_KEY, JSON.stringify(routingPreferences));
+    } catch {
+      // ignore storage errors
+    }
+  }, [routingPreferences]);
+
+  const refreshProviders = useCallback(async () => {
+    try {
+      const data = await fetchAiProviders();
+      if (Array.isArray(data.providers)) {
+        setProviders(data.providers);
+        const anyConfigured = data.providers.some((p) => p.configured);
+        setServerKeyConfigured(anyConfigured);
+      }
+    } catch {
+      // Keep previous snapshot if server is temporarily unreachable
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -234,14 +289,17 @@ export default function App() {
       } catch {
         // Leave unknown if server is unreachable
       }
+      if (!cancelled) {
+        await refreshProviders();
+      }
     };
     if (connectAIOpen || serverKeyConfigured === null) {
-      checkHealth();
+      void checkHealth();
     }
     return () => {
       cancelled = true;
     };
-  }, [connectAIOpen]);
+  }, [connectAIOpen, serverKeyConfigured, refreshProviders]);
 
   const [topic, setTopic] = useState<TopicConfig>(
     () =>
@@ -260,6 +318,9 @@ export default function App() {
   const [grounding, setGrounding] = useState<GroundingContext | null>(() => restored?.grounding ?? null);
   const [rewrittenTexts, setRewrittenTexts] = useState<Record<string, string>>(
     () => restored?.rewrittenTexts ?? {}
+  );
+  const [editPolicy, setEditPolicy] = useState<EditPolicy>(() =>
+    normalizeEditPolicy(restored?.editPolicy)
   );
   const [includeBibliography, setIncludeBibliography] = useState<boolean>(
     () => restored?.includeBibliography ?? true
@@ -333,6 +394,7 @@ export default function App() {
           manifest,
           grounding,
           rewrittenTexts,
+          editPolicy,
           includeBibliography,
           includeAiDisclosure,
           externalSimilarityReport,
@@ -376,6 +438,7 @@ export default function App() {
     manifest,
     grounding,
     rewrittenTexts,
+    editPolicy,
     includeBibliography,
     includeAiDisclosure,
     externalSimilarityReport,
@@ -419,13 +482,20 @@ export default function App() {
   // so batch commits do not stall the UI thread mid-rewrite
   const audit = useMemo(() => {
     if (!template || isRunningAll) return null;
-    return auditDocument(template, manifest, rewrittenTexts, evidenceCards);
-  }, [template, manifest, rewrittenTexts, evidenceCards, isRunningAll]);
+    return auditDocument(template, manifest, rewrittenTexts, evidenceCards, editPolicy);
+  }, [template, manifest, rewrittenTexts, evidenceCards, editPolicy, isRunningAll]);
 
   const precisionSummary = useMemo(() => {
     if (!template || isRunningAll) return null;
-    return verifyDocumentPrecision(template, manifest, rewrittenTexts, evidenceCards, references);
-  }, [template, manifest, rewrittenTexts, evidenceCards, references, isRunningAll]);
+    return verifyDocumentPrecision(
+      template,
+      manifest,
+      rewrittenTexts,
+      evidenceCards,
+      references,
+      editPolicy
+    );
+  }, [template, manifest, rewrittenTexts, evidenceCards, references, editPolicy, isRunningAll]);
 
   const allReferenceChunks = useMemo(() => chunkReferenceFiles(references), [references]);
 
@@ -434,6 +504,50 @@ export default function App() {
       setSelectedSectionId(template.sections[0].id);
     }
   }, [template, selectedSectionId]);
+
+  const handleTestAllProviders = async () => {
+    setIsTestingProviders(true);
+    try {
+      const res = await testAiProviders(undefined, model);
+      if (Array.isArray(res.providers)) {
+        setProviders(res.providers);
+        setServerKeyConfigured(res.providers.some((p) => p.configured));
+      }
+      const okCount = res.results.filter((r) => r.ok).length;
+      const total = res.results.length;
+      if (total > 0) {
+        setConnectionStatus({
+          state: okCount > 0 ? 'ok' : 'error',
+          message:
+            okCount > 0
+              ? `${okCount} of ${total} configured provider(s) responded.`
+              : `0 of ${total} configured provider(s) responded. Check server logs or env keys.`,
+        });
+      }
+    } catch (err) {
+      setConnectionStatus({
+        state: 'error',
+        message: err instanceof Error ? err.message : 'Provider test failed.',
+      });
+    } finally {
+      setIsTestingProviders(false);
+    }
+  };
+
+  const handleResetProviderHealth = async () => {
+    try {
+      const res = await resetAiProviderHealth();
+      if (Array.isArray(res.providers)) {
+        setProviders(res.providers);
+      }
+      setConnectionStatus({ state: 'idle', message: 'Health cooldowns reset.' });
+    } catch (err) {
+      setConnectionStatus({
+        state: 'error',
+        message: err instanceof Error ? err.message : 'Could not reset provider health.',
+      });
+    }
+  };
 
   const handleTestAndLoadModels = async () => {
     setConnectionStatus({ state: 'testing', message: 'Testing…' });
@@ -446,6 +560,7 @@ export default function App() {
         if (res.fallbackNotice) pushLog('info', 3, res.fallbackNotice);
       }
       setConnectionStatus({ state: 'ok', message: res.message });
+      void refreshProviders();
     } catch (err) {
       setConnectionStatus({
         state: 'error',
@@ -789,6 +904,21 @@ export default function App() {
 
     const approvedEvidence = effectiveCards.filter((c) => c.included);
 
+    const policySafeguards: string[] = [];
+    if (editPolicy.preserveNumbersVerbatim) {
+      policySafeguards.push('Preserve every numeric value, statistic, percentage, and unit verbatim.');
+    }
+    if (editPolicy.preserveCitationsVerbatim) {
+      policySafeguards.push('Preserve every existing in-text citation marker verbatim.');
+    }
+    const effectiveTopicForCall: TopicConfig =
+      policySafeguards.length > 0
+        ? {
+            ...topic,
+            notes: [topic.notes?.trim(), policySafeguards.join(' ')].filter(Boolean).join('\n'),
+          }
+        : topic;
+
     try {
       const unitBatches = buildRewriteBatches(units, 35, 18_000);
       const batchWaveSize = pacingDelayMs === 0 ? concurrency : 1;
@@ -822,7 +952,7 @@ export default function App() {
                   ? job.sections.map((s) => s.title).join(' | ').slice(0, 140)
                   : primary.title,
                 sectionKind: primary.kind,
-                topic,
+                topic: effectiveTopicForCall,
                 lockedEntities,
                 bannedTerms,
                 evidenceCards: approvedEvidence,
@@ -914,7 +1044,7 @@ export default function App() {
     if (!section) return;
     const unitIdSet = new Set(section.unitIds);
     const units = template.units.filter(
-      (u) => unitIdSet.has(u.id) && !u.locked && isLexicalUnit(u.text)
+      (u) => unitIdSet.has(u.id) && isUnitEditable(u, section, editPolicy) && isLexicalUnit(u.text)
     );
     await rewriteJobInternal(
       {
@@ -943,7 +1073,15 @@ export default function App() {
     abortControllerRef.current = ac;
 
     const pending = template.sections.filter((s) => s.status !== 'done' && s.status !== 'skipped');
-    const jobs = packSectionsIntoRewriteJobs(pending, template.units, isLexicalUnit);
+    const jobs = packSectionsIntoRewriteJobs(
+      pending,
+      template.units,
+      isLexicalUnit,
+      undefined,
+      undefined,
+      undefined,
+      editPolicy
+    );
     let completedSections = 0;
     let nextIdx = 0;
 
@@ -1061,16 +1199,22 @@ export default function App() {
         byUnit.set(l.unitId, list);
       }
 
-      const items = Array.from(byUnit.entries()).map(([unitId, leakedTerms]) => {
-        const unit = template.units.find((u) => u.id === unitId)!;
-        return {
-          unitId,
-          leakedTerms,
-          currentText: rewrittenTexts[unitId] ?? unit.text,
-          wordCount: unit.wordCount,
-          scriptHint: unit.scriptHint,
-        };
-      });
+      const items = Array.from(byUnit.entries())
+        .map(([unitId, leakedTerms]) => {
+          const unit = template.units.find((u) => u.id === unitId);
+          if (!unit) return null;
+          const sec = template.sections.find((s) => s.id === unit.sectionId);
+          if (!isUnitEditable(unit, sec, editPolicy)) return null;
+          return {
+            unitId,
+            leakedTerms,
+            currentText: rewrittenTexts[unitId] ?? unit.text,
+            wordCount: unit.wordCount,
+            scriptHint: unit.scriptHint,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+      if (items.length === 0) return;
 
       const res = await fixLeakageUnitsApi({
         model,
@@ -1168,6 +1312,7 @@ export default function App() {
     manifest,
     grounding,
     rewrittenTexts,
+    editPolicy,
     includeBibliography,
     includeAiDisclosure,
     externalSimilarityReport,
@@ -1210,6 +1355,7 @@ export default function App() {
         : null
     );
     setRewrittenTexts(parsed.rewrittenTexts ?? {});
+    setEditPolicy(normalizeEditPolicy(parsed.editPolicy));
     if (typeof parsed.includeBibliography === 'boolean') {
       setIncludeBibliography(parsed.includeBibliography);
     }
@@ -1312,7 +1458,9 @@ export default function App() {
   const handleParaphraseUnit = async (unitId: string, matchedPhrases: string[]) => {
     if (!template) return;
     const unit = template.units.find((u) => u.id === unitId);
-    if (!unit || unit.locked) return;
+    if (!unit) return;
+    const section = template.sections.find((s) => s.id === unit.sectionId);
+    if (!isUnitEditable(unit, section, editPolicy)) return;
     const currentText =
       typeof rewrittenTexts[unit.id] === 'string' ? rewrittenTexts[unit.id] : unit.text;
     const lockedEntities = (manifest?.lockedEntities ?? [])
@@ -1338,9 +1486,9 @@ export default function App() {
   const handleRewriteSingleUnit = async (unitId: string) => {
     if (!template) return;
     const unit = template.units.find((u) => u.id === unitId);
-    if (!unit || unit.locked) return;
+    if (!unit) return;
     const section = template.sections.find((s) => s.id === unit.sectionId);
-    if (!section) return;
+    if (!section || !isUnitEditable(unit, section, editPolicy)) return;
 
     const lockedEntities = (manifest?.lockedEntities ?? [])
       .filter((e) => e.locked)
@@ -1463,8 +1611,12 @@ export default function App() {
 
       // Group editable flagged units by section so prompts preserve section metadata
       const bySection = new Map<string, TemplateDocument['units']>();
+      const sectionById = new Map(template.sections.map((s) => [s.id, s]));
       for (const unit of template.units) {
-        if (!flaggedSet.has(unit.id) || unit.locked || !isLexicalUnit(unit.text)) continue;
+        const sec = sectionById.get(unit.sectionId);
+        if (!flaggedSet.has(unit.id) || !isUnitEditable(unit, sec, editPolicy) || !isLexicalUnit(unit.text)) {
+          continue;
+        }
         const list = bySection.get(unit.sectionId) ?? [];
         list.push(unit);
         bySection.set(unit.sectionId, list);
@@ -1796,7 +1948,10 @@ export default function App() {
 
             const unitIdSet = new Set(section.unitIds);
             const units = tpl.units.filter(
-              (u) => unitIdSet.has(u.id) && !u.locked && isLexicalUnit(u.text)
+              (u) =>
+                unitIdSet.has(u.id) &&
+                isUnitEditable(u, section, workingProject.editPolicy ?? editPolicy) &&
+                isLexicalUnit(u.text)
             );
             if (units.length === 0) {
               tpl.sections[sIdx] = { ...section, status: 'skipped' };
@@ -2108,6 +2263,43 @@ export default function App() {
     }
   };
 
+  const handleBulkSectionLock = (preset: BulkSectionLockPreset) => {
+    setTemplate((prev) => {
+      if (!prev) return prev;
+      const nextSections = applyBulkSectionLock(prev.sections, preset);
+      return { ...prev, sections: nextSections };
+    });
+    const labels: Record<BulkSectionLockPreset, string> = {
+      lock_all: 'Locked all sections unchanged.',
+      unlock_all: 'Unlocked all sections for editing.',
+      lock_sensitive: 'Locked sensitive & primary data sections.',
+      lock_front_matter: 'Locked front matter sections.',
+      lock_references: 'Locked references sections.',
+      lock_headers_footers: 'Locked header and footer sections.',
+    };
+    pushLog('info', 1, labels[preset]);
+  };
+
+  const handleToggleUnitLock = (unitId: string, locked: boolean) => {
+    setTemplate((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        units: prev.units.map((u) => (u.id === unitId ? { ...u, locked } : u)),
+      };
+    });
+  };
+
+  const handleBulkUnitLockInSection = (sectionId: string, mode: BulkUnitLockMode) => {
+    setTemplate((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        units: applyBulkUnitLockInSection(prev.units, sectionId, mode),
+      };
+    });
+  };
+
   const handleJumpToUnit = (sectionId: string, unitId: string) => {
     setSelectedSectionId(sectionId);
     setFocusedUnitId(unitId);
@@ -2237,6 +2429,12 @@ export default function App() {
         serverKeyConfigured={serverKeyConfigured}
         onTestAndLoadModels={handleTestAndLoadModels}
         onSwitchToNextWorkingModel={handleSwitchToNextWorkingModel}
+        routingPreferences={routingPreferences}
+        onChangeRoutingPreferences={setRoutingPreferences}
+        providers={providers}
+        isTestingProviders={isTestingProviders}
+        onTestAllProviders={handleTestAllProviders}
+        onResetProviderHealth={handleResetProviderHealth}
       />
 
       <main className="flex-1 max-w-[1280px] w-full mx-auto px-4 sm:px-6 py-8">
@@ -2303,6 +2501,9 @@ export default function App() {
             onUpdateSectionAction={handleUpdateSectionAction}
             onToggleSectionKeepOriginal={handleToggleSectionKeepOriginal}
             onLockAllSensitiveSections={handleLockAllSensitiveSections}
+            onBulkSectionLock={handleBulkSectionLock}
+            editPolicy={editPolicy}
+            onChangeEditPolicy={setEditPolicy}
             onOpenManifestLibrary={() => setManifestLibraryOpen(true)}
             onTogglePdfPageKeepOriginal={handleTogglePdfPageKeepOriginal}
             onAddSnippedAsset={handleAddSnippedAsset}
@@ -2359,6 +2560,9 @@ export default function App() {
             onOpenBatchQueue={() => setBatchOpen(true)}
             batchQueueCount={batchJobs.length}
             precisionSummary={precisionSummary}
+            editPolicy={editPolicy}
+            onChangeEditPolicy={setEditPolicy}
+            onBulkSectionLock={handleBulkSectionLock}
             onNext={() => setActiveTab(4)}
           />
         )}
@@ -2422,6 +2626,9 @@ export default function App() {
             }}
             onUpdateSectionChartSpec={handleUpdateSectionChartSpec}
             onSaveProject={handleSaveProject}
+            editPolicy={editPolicy}
+            onToggleUnitLock={handleToggleUnitLock}
+            onBulkUnitLockInSection={handleBulkUnitLockInSection}
           />
         )}
       </main>

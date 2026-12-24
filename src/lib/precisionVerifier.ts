@@ -1,5 +1,6 @@
 import type {
   DocumentPrecisionSummary,
+  EditPolicy,
   EvidenceCard,
   LockedEntity,
   PrecisionFlagKind,
@@ -10,6 +11,7 @@ import type {
   UnitPrecisionFlag,
   UnitPrecisionResult,
 } from '../types/workspace';
+import { isUnitEditable } from './editControls.ts';
 
 const PLACEHOLDER_RE = /\[(Insert|Replace|Upload|Attach|Verify)\b[^\]]*\]/i;
 
@@ -47,49 +49,72 @@ export function normalizeNumericToken(raw: string): string {
  */
 export function extractNumericTokens(text: string): string[] {
   if (!text) return [];
-  const results = new Set<string>();
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const coveredRanges: Array<[number, number]> = [];
+
+  const isCovered = (start: number, end: number) =>
+    coveredRanges.some(([s, e]) => start >= s && end <= e);
+
+  const pushUnique = (raw: string, start: number, end: number) => {
+    const clean = raw.trim().replace(/[,.;:]+$/g, '').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase().replace(/\s+/g, '');
+    coveredRanges.push([start, start + clean.length]);
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push(clean);
+  };
 
   // 1. p-values: p < 0.05, p=0.001, p ≤ 0.01
   const pValRe = /\bp\s*[<>=≤≥]\s*0?\.\d+/gi;
   for (const m of text.matchAll(pValRe)) {
-    results.add(m[0].trim());
+    const start = m.index ?? 0;
+    pushUnique(m[0], start, start + m[0].length);
   }
 
   // 2. Sample sizes: n = 120, N=450
   const nValRe = /\bn\s*=\s*\d[\d,]*(?:\.\d+)?/gi;
   for (const m of text.matchAll(nValRe)) {
-    results.add(m[0].trim());
+    const raw = m[0].replace(/[,.;:]+$/g, '');
+    const start = m.index ?? 0;
+    pushUnique(raw, start, start + raw.length);
   }
 
   // 3. Percentages: 12%, 45.6 %, 0.8%
   const pctRe = /\b\d[\d,]*(?:\.\d+)?\s*%/g;
   for (const m of text.matchAll(pctRe)) {
-    results.add(m[0].trim());
+    const start = m.index ?? 0;
+    if (isCovered(start, start + m[0].length)) continue;
+    pushUnique(m[0], start, start + m[0].length);
   }
 
-  // 4. Decimals not already covered inside p-values/percentages
+  // 4. Decimals not already covered inside p-values, sample sizes, or percentages
   const decRe = /\b\d+\.\d+\b/g;
   for (const m of text.matchAll(decRe)) {
-    const val = m[0];
-    // Avoid duplicating plain version of "0.05" if exact match is already inside p<0.05? Keep normalized lookup separately.
-    results.add(val);
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    if (isCovered(start, end)) continue;
+    pushUnique(m[0], start, end);
   }
 
-  // 5. Years & multi-digit integers (>= 10), skipping things attached directly to letters like sec-1 or v2
+  // 5. Years & multi-digit integers (>= 10), skipping things attached directly to letters or already covered
   const intRe = /(?<![a-zA-Z0-9-])\d[\d,]*(?![a-zA-Z0-9.%])/g;
   for (const m of text.matchAll(intRe)) {
-    const raw = m[0];
+    const raw = m[0].replace(/[,.;:]+$/g, '');
+    const start = m.index ?? 0;
+    const end = start + raw.length;
+    if (isCovered(start, end)) continue;
     const clean = raw.replace(/,/g, '');
     if (clean.length < 2) continue;
     // Skip bracketed citation numbers like [12]
-    const idx = m.index ?? 0;
-    const prev = idx > 0 ? text[idx - 1] : '';
-    const next = idx + raw.length < text.length ? text[idx + raw.length] : '';
+    const prev = start > 0 ? text[start - 1] : '';
+    const next = end < text.length ? text[end] : '';
     if (prev === '[' && next === ']') continue;
-    results.add(raw);
+    pushUnique(raw, start, end);
   }
 
-  return Array.from(results);
+  return results;
 }
 
 /**
@@ -376,7 +401,8 @@ export function verifyDocumentPrecision(
   manifest: PreservationManifest | null,
   rewrittenTexts: Record<string, string>,
   evidenceCards: EvidenceCard[],
-  references: ReferenceFile[]
+  references: ReferenceFile[],
+  editPolicy?: EditPolicy | null
 ): DocumentPrecisionSummary {
   const sectionMap = new Map(template.sections.map((s) => [s.id, s]));
   const lockedEntities = manifest?.lockedEntities ?? [];
@@ -403,11 +429,7 @@ export function verifyDocumentPrecision(
 
   for (const unit of template.units) {
     const sec = sectionMap.get(unit.sectionId);
-    const isLockedOrKeptOriginal = Boolean(
-      unit.locked ||
-        sec?.keepOriginalUnchanged ||
-        (sec?.sensitive && sec.sensitiveAction === 'keep_original')
-    );
+    const isLockedOrKeptOriginal = !isUnitEditable(unit, sec, editPolicy);
 
     const res = verifyUnitPrecision(unit, rewrittenTexts[unit.id], {
       lockedEntities,

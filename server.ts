@@ -18,6 +18,13 @@ import {
   findBatchUnitRepairTargets,
   selectRelevantPromptContext,
 } from './src/lib/rewriteOptimization.ts';
+import {
+  getProviderHealthSnapshots,
+  probeConfiguredProviders,
+  resetProviderHealthState,
+  runSmartMultiProviderTask,
+} from './src/lib/multiProviderServer.ts';
+import { ALL_PROVIDER_IDS, type AiProviderId } from './src/lib/aiRouter.ts';
 
 // Also support .env.local for local setups without overriding existing env vars
 dotenv.config({ path: '.env.local' });
@@ -92,6 +99,7 @@ function rateLimitMiddleware(limiter: SlidingWindowRateLimiter, label: string) {
   };
 }
 
+app.use('/api/ai', rateLimitMiddleware(geminiModelCheckLimiter, 'provider check'));
 app.use('/api/gemini/models', rateLimitMiddleware(geminiModelCheckLimiter, 'model check'));
 app.use('/api/gemini/test', rateLimitMiddleware(geminiModelCheckLimiter, 'connection test'));
 app.use('/api/gemini/manifest', rateLimitMiddleware(geminiWriteLimiter, 'manifest'));
@@ -517,12 +525,74 @@ function sendApiError(res: Response, err: unknown) {
 app.get('/api/health', (_req: Request, res: Response) => {
   const healthyModels = FAILOVER_WRITING_MODELS.filter((id) => !isModelCoolingDown(id));
   const keys = getConfiguredApiKeys();
+  const providers = getProviderHealthSnapshots();
+  const configuredProviders = providers.filter((p) => p.configured).map((p) => p.id);
   res.json({
     ok: true,
-    configured: keys.length > 0,
+    configured: configuredProviders.length > 0,
     keyCount: keys.length,
     healthyModelCount: healthyModels.length,
+    providerCount: configuredProviders.length,
+    configuredProviders,
   });
+});
+
+// Public multi-provider status & smart health snapshot (NEVER returns API keys)
+app.get('/api/ai/providers', (_req: Request, res: Response) => {
+  res.json({ providers: getProviderHealthSnapshots() });
+});
+
+app.post('/api/ai/reset-health', (_req: Request, res: Response) => {
+  resetProviderHealthState();
+  modelCooldownUntil.clear();
+  keyCooldownUntil.clear();
+  res.json({ ok: true, providers: getProviderHealthSnapshots() });
+});
+
+app.post('/api/ai/test', async (req: Request, res: Response) => {
+  try {
+    const requestedModel = getSafeModel(req.body?.model);
+    const rawProvider = req.body?.providerId;
+    if (
+      rawProvider !== undefined &&
+      (typeof rawProvider !== 'string' || !ALL_PROVIDER_IDS.includes(rawProvider as AiProviderId))
+    ) {
+      res.status(400).json({ error: 'Unknown AI provider ID.', code: 'bad_request' });
+      return;
+    }
+    const targetProvider = rawProvider as AiProviderId | undefined;
+    const probed = await probeConfiguredProviders(async () => {
+      const clients = getGeminiClients();
+      const { modelUsed } = await runInteractionWithFailover(
+        clients,
+        {
+          model: requestedModel,
+          input: 'Reply with the single word OK.',
+          generation_config: getThinkingConfig(requestedModel, 'balanced'),
+          store: false,
+        },
+        { timeoutMs: 8_000 }
+      );
+      return { modelUsed };
+    }, targetProvider);
+    res.json({
+      ok: true,
+      results: probed.results.map((r) => ({
+        id: r.id,
+        ok: r.ok,
+        latencyMs: r.latencyMs,
+        model: r.modelUsed,
+        modelUsed: r.modelUsed,
+        message: r.ok
+          ? `Connected (${r.modelUsed || 'default'}) in ${r.latencyMs}ms.`
+          : r.error || 'Provider check failed.',
+        error: r.error,
+      })),
+      providers: probed.providers,
+    });
+  } catch (err) {
+    sendApiError(res, err);
+  }
 });
 
 // 1. Test connection & dynamically list available models via ai.models.list()
@@ -638,7 +708,8 @@ app.post('/api/gemini/manifest', async (req: Request, res: Response) => {
     } = validated.value;
     const accuracyMode = req.body?.accuracyMode;
 
-    const clients = getGeminiClients();
+    const systemInstruction =
+      'You are a meticulous academic document auditor. Preserve every institutional name, person name, degree, year, and header/footer string verbatim as written in the source template. Do not invent names.';
     const prompt = [
       `Analyze this academic template "${fileName}" that must be adapted to the NEW topic: "${newTopicTitle}".`,
       `Return strictly valid JSON with:`,
@@ -654,14 +725,20 @@ app.post('/api/gemini/manifest', async (req: Request, res: Response) => {
       `Document text sample: ${JSON.stringify(sampleUnits)}`,
     ].join('\n');
 
-    const { interaction, modelUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
-      model,
-      input: prompt,
-      generation_config: getThinkingConfig(model, accuracyMode),
-      system_instruction:
-        'You are a meticulous academic document auditor. Preserve every institutional name, person name, degree, year, and header/footer string verbatim as written in the source template. Do not invent names.',
-      response_format: {
-        type: 'text',
+    const smartRes = await runSmartMultiProviderTask({
+      systemInstruction,
+      prompt,
+      expectJson: true,
+      routing: req.body?.routing,
+      runGemini: async () => {
+        const clients = getGeminiClients();
+        return runInteractionWithFailover(clients, {
+          model,
+          input: prompt,
+          generation_config: getThinkingConfig(model, accuracyMode),
+          system_instruction: systemInstruction,
+          response_format: {
+            type: 'text',
         mime_type: 'application/json',
         schema: {
           type: 'object',
@@ -730,9 +807,12 @@ app.post('/api/gemini/manifest', async (req: Request, res: Response) => {
         },
       },
       store: false,
+        });
+      },
     });
 
-    const parsed = parseJsonSafe<any>(interaction.output_text);
+    const { outputText, modelUsed, providerUsed, fallbackNotice, attemptedProviders } = smartRes;
+    const parsed = parseJsonSafe<any>(outputText);
 
     res.json({
       manifest: {
@@ -763,7 +843,9 @@ app.post('/api/gemini/manifest', async (req: Request, res: Response) => {
         })),
       },
       modelUsed,
+      providerUsed,
       fallbackNotice,
+      attemptedProviders,
     });
   } catch (err) {
     sendApiError(res, err);
@@ -787,7 +869,6 @@ app.post('/api/gemini/grounding-summary', async (req: Request, res: Response) =>
     } = req.body ?? {};
     const { references, excludeTitles } = validated.value;
 
-    const clients = getGeminiClients();
     const hasRefs = references.length > 0;
     const refBlocks = hasRefs
       ? references
@@ -821,64 +902,75 @@ app.post('/api/gemini/grounding-summary', async (req: Request, res: Response) =>
     const useSearch = Boolean(enableSearchGrounding) && (!hasRefs || Boolean(searchMore));
     const tools = useSearch ? [{ type: 'google_search' as const }] : undefined;
 
-    const { interaction, modelUsed, searchFallbackUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
-      model,
-      input: prompt,
-      tools,
-      generation_config: getThinkingConfig(model, accuracyMode),
-      system_instruction:
-        'You are a rigorous university research librarian. Every Evidence Card must cite a real uploaded file or a verified web/peer-reviewed source. Never fabricate DOIs, author lists, or statistics.',
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            evidenceCards: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  keyFact: { type: 'string' },
-                  sampleOrStat: { type: 'string' },
-                  authorYear: { type: 'string' },
-                  journalOrSource: { type: 'string' },
-                  citationText: { type: 'string' },
-                  url: { type: 'string' },
-                  sourceType: {
-                    type: 'string',
-                    enum: ['uploaded_paper', 'web_search', 'guideline'],
+    const systemInstruction =
+      'You are a rigorous university research librarian. Every Evidence Card must cite a real uploaded file or a verified web/peer-reviewed source. Never fabricate DOIs, author lists, or statistics.';
+    const smartRes = await runSmartMultiProviderTask({
+      systemInstruction,
+      prompt,
+      expectJson: true,
+      routing: req.body?.routing,
+      runGemini: async () => {
+        const clients = getGeminiClients();
+        const r = await runInteractionWithFailover(clients, {
+          model,
+          input: prompt,
+          tools,
+          generation_config: getThinkingConfig(model, accuracyMode),
+          system_instruction: systemInstruction,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                evidenceCards: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      keyFact: { type: 'string' },
+                      sampleOrStat: { type: 'string' },
+                      authorYear: { type: 'string' },
+                      journalOrSource: { type: 'string' },
+                      citationText: { type: 'string' },
+                      url: { type: 'string' },
+                      sourceType: {
+                        type: 'string',
+                        enum: ['uploaded_paper', 'web_search', 'guideline'],
+                      },
+                      verified: { type: 'boolean' },
+                    },
+                    required: ['keyFact', 'authorYear', 'journalOrSource', 'citationText', 'sourceType', 'verified'],
                   },
-                  verified: { type: 'boolean' },
                 },
-                required: ['keyFact', 'authorYear', 'journalOrSource', 'citationText', 'sourceType', 'verified'],
-              },
-            },
-            keyFacts: { type: 'array', items: { type: 'string' } },
-            citations: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  title: { type: 'string' },
-                  citationText: { type: 'string' },
-                  sourceName: { type: 'string' },
-                  url: { type: 'string' },
-                  verified: { type: 'boolean' },
+                keyFacts: { type: 'array', items: { type: 'string' } },
+                citations: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      title: { type: 'string' },
+                      citationText: { type: 'string' },
+                      sourceName: { type: 'string' },
+                      url: { type: 'string' },
+                      verified: { type: 'boolean' },
+                    },
+                    required: ['title', 'citationText', 'sourceName', 'verified'],
+                  },
                 },
-                required: ['title', 'citationText', 'sourceName', 'verified'],
+                searchQueriesUsed: { type: 'array', items: { type: 'string' } },
               },
+              required: ['evidenceCards', 'keyFacts', 'citations', 'searchQueriesUsed'],
             },
-            searchQueriesUsed: { type: 'array', items: { type: 'string' } },
           },
-          required: ['evidenceCards', 'keyFacts', 'citations', 'searchQueriesUsed'],
-        },
+          store: false,
+        });
+        return { ...r, webSources: extractUrlCitations(r.interaction) };
       },
-      store: false,
     });
 
-    const parsed = parseJsonSafe<any>(interaction.output_text);
-    const webSources = extractUrlCitations(interaction);
+    const { outputText, modelUsed, providerUsed, searchFallbackUsed, fallbackNotice, webSources, attemptedProviders } = smartRes;
+    const parsed = parseJsonSafe<any>(outputText);
 
     const evidenceCards = (parsed.evidenceCards || []).map((c: any, idx: number) => ({
       id: `ev-${Date.now()}-${idx + 1}`,
@@ -910,7 +1002,9 @@ app.post('/api/gemini/grounding-summary', async (req: Request, res: Response) =>
       },
       searchFallbackUsed,
       modelUsed,
+      providerUsed,
       fallbackNotice,
+      attemptedProviders,
       note: searchFallbackUsed
         ? 'Live Google Search quota is unavailable on this key right now, so these cards were prepared without live web lookup. Verify citations and local statistics before final submission.'
         : undefined,
@@ -989,7 +1083,6 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
       units,
     } = validated.value;
 
-    const clients = getGeminiClients();
     const isPrimaryResults = sectionKind === 'results_primary_data';
 
     const isStrictLength = rewriteMode !== 'shorten';
@@ -1095,38 +1188,49 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
       topic
     );
 
-    const { interaction, modelUsed, searchFallbackUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
-      model,
-      input: prompt,
-      tools,
-      generation_config: getThinkingConfig(model, accuracyMode),
-      system_instruction: systemInstruction,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            replacements: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  id: { type: 'string' },
-                  text: { type: 'string' },
+    const smartRes = await runSmartMultiProviderTask({
+      systemInstruction,
+      prompt,
+      expectJson: true,
+      routing: req.body?.routing,
+      runGemini: async () => {
+        const clients = getGeminiClients();
+        const r = await runInteractionWithFailover(clients, {
+          model,
+          input: prompt,
+          tools,
+          generation_config: getThinkingConfig(model, accuracyMode),
+          system_instruction: systemInstruction,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                replacements: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      id: { type: 'string' },
+                      text: { type: 'string' },
+                    },
+                    required: ['id', 'text'],
+                  },
                 },
-                required: ['id', 'text'],
               },
+              required: ['replacements'],
             },
           },
-          required: ['replacements'],
-        },
+          store: false,
+        });
+        return { ...r, webSources: extractUrlCitations(r.interaction) };
       },
-      store: false,
     });
 
+    const { outputText, modelUsed, providerUsed, searchFallbackUsed, fallbackNotice, webSources, attemptedProviders } = smartRes;
     const parsed = parseJsonSafe<{ replacements: Array<{ id: string; text: string }> }>(
-      interaction.output_text
+      outputText
     );
 
     const replacements: Record<string, string> = {};
@@ -1136,8 +1240,8 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
       }
     }
 
-    // Zero-overhead server-side precision check: triggers ONE micro-repair pass ONLY for units
-    // that dropped a locked entity, leaked a banned term, lost script, or fabricated figures/citations.
+    // Deterministic precision check; triggers ONE conditional extra Gemini API call
+    // ONLY for units that dropped a locked entity, leaked a banned term, lost script, or fabricated figures/citations.
     let autoRepairedCount = 0;
     const repairCheck = findBatchUnitRepairTargets({
       units,
@@ -1162,41 +1266,51 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
         ].join('\n\n');
 
         const activeModel = modelUsed || model;
-        const repairRun = await runInteractionWithFailover(
-          clients,
-          {
-            model: activeModel,
-            input: repairPrompt,
-            generation_config: getThinkingConfig(activeModel, 'balanced'),
-            system_instruction: systemInstruction,
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: {
-                type: 'object',
-                properties: {
-                  replacements: {
-                    type: 'array',
-                    items: {
-                      type: 'object',
-                      properties: {
-                        id: { type: 'string' },
-                        text: { type: 'string' },
+        const repairRes = await runSmartMultiProviderTask({
+          systemInstruction,
+          prompt: repairPrompt,
+          expectJson: true,
+          timeoutMs: 18_000,
+          routing: req.body?.routing,
+          runGemini: async () => {
+            const clients = getGeminiClients();
+            return runInteractionWithFailover(
+              clients,
+              {
+                model: activeModel,
+                input: repairPrompt,
+                generation_config: getThinkingConfig(activeModel, 'balanced'),
+                system_instruction: systemInstruction,
+                response_format: {
+                  type: 'text',
+                  mime_type: 'application/json',
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      replacements: {
+                        type: 'array',
+                        items: {
+                          type: 'object',
+                          properties: {
+                            id: { type: 'string' },
+                            text: { type: 'string' },
+                          },
+                          required: ['id', 'text'],
+                        },
                       },
-                      required: ['id', 'text'],
                     },
+                    required: ['replacements'],
                   },
                 },
-                required: ['replacements'],
+                store: false,
               },
-            },
-            store: false,
+              { timeoutMs: 18_000 }
+            );
           },
-          { timeoutMs: 18_000 }
-        );
+        });
 
         const repairedParsed = parseJsonSafe<{ replacements: Array<{ id: string; text: string }> }>(
-          repairRun.interaction.output_text
+          repairRes.outputText
         );
         const unitById = new Map(units.map((u) => [u.id, u]));
         const refFiles = (referenceExcerpts || []).map((r, i) => ({
@@ -1254,10 +1368,12 @@ app.post('/api/gemini/rewrite-section', async (req: Request, res: Response) => {
 
     res.json({
       replacements,
-      webSources: extractUrlCitations(interaction),
+      webSources,
       searchFallbackUsed,
       modelUsed,
+      providerUsed,
       fallbackNotice,
+      attemptedProviders,
       autoRepairedCount,
     });
   } catch (err) {
@@ -1282,7 +1398,6 @@ app.post('/api/gemini/fix-leakage', async (req: Request, res: Response) => {
       return;
     }
 
-    const clients = getGeminiClients();
     const prompt = [
       `Clean remaining old-topic terms for the NEW topic: "${String(topic?.title || '')}".`,
       `Locked entities (keep verbatim): ${JSON.stringify(lockedEntities || [])}`,
@@ -1297,37 +1412,46 @@ app.post('/api/gemini/fix-leakage', async (req: Request, res: Response) => {
       topic
     );
 
-    const { interaction, modelUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
-      model,
-      input: prompt,
-      generation_config: getThinkingConfig(model, accuracyMode),
-      system_instruction: systemInstruction,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            replacements: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  id: { type: 'string' },
-                  text: { type: 'string' },
+    const smartRes = await runSmartMultiProviderTask({
+      systemInstruction,
+      prompt,
+      expectJson: true,
+      routing: req.body?.routing,
+      runGemini: async () => {
+        const clients = getGeminiClients();
+        return runInteractionWithFailover(clients, {
+          model,
+          input: prompt,
+          generation_config: getThinkingConfig(model, accuracyMode),
+          system_instruction: systemInstruction,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                replacements: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      id: { type: 'string' },
+                      text: { type: 'string' },
+                    },
+                    required: ['id', 'text'],
+                  },
                 },
-                required: ['id', 'text'],
               },
+              required: ['replacements'],
             },
           },
-          required: ['replacements'],
-        },
+          store: false,
+        });
       },
-      store: false,
     });
 
     const parsed = parseJsonSafe<{ replacements: Array<{ id: string; text: string }> }>(
-      interaction.output_text
+      smartRes.outputText
     );
 
     const replacements: Record<string, string> = {};
@@ -1336,7 +1460,13 @@ app.post('/api/gemini/fix-leakage', async (req: Request, res: Response) => {
         replacements[item.id] = item.text;
       }
     }
-    res.json({ replacements, modelUsed, fallbackNotice });
+    res.json({
+      replacements,
+      modelUsed: smartRes.modelUsed,
+      providerUsed: smartRes.providerUsed,
+      fallbackNotice: smartRes.fallbackNotice,
+      attemptedProviders: smartRes.attemptedProviders,
+    });
   } catch (err) {
     sendApiError(res, err);
   }
@@ -1360,7 +1490,6 @@ app.post('/api/gemini/paraphrase-unit', async (req: Request, res: Response) => {
       scriptHint,
     } = validated.value;
 
-    const clients = getGeminiClients();
     const prompt = [
       `Paraphrase the following academic passage originally so it expresses the same scholarly meaning without reusing phrasing from the overlapping source spans.`,
       `Keep approximate word count (~${wordCount} words).`,
@@ -1380,28 +1509,43 @@ app.post('/api/gemini/paraphrase-unit', async (req: Request, res: Response) => {
       topic
     );
 
-    const { interaction, modelUsed, fallbackNotice } = await runInteractionWithFailover(clients, {
-      model,
-      input: prompt,
-      generation_config: getThinkingConfig(model, accuracyMode),
-      system_instruction: systemInstruction,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            text: { type: 'string' },
+    const smartRes = await runSmartMultiProviderTask({
+      systemInstruction,
+      prompt,
+      expectJson: true,
+      routing: req.body?.routing,
+      runGemini: async () => {
+        const clients = getGeminiClients();
+        return runInteractionWithFailover(clients, {
+          model,
+          input: prompt,
+          generation_config: getThinkingConfig(model, accuracyMode),
+          system_instruction: systemInstruction,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                text: { type: 'string' },
+              },
+              required: ['text'],
+            },
           },
-          required: ['text'],
-        },
+          store: false,
+        });
       },
-      store: false,
     });
 
-    const parsed = parseJsonSafe<{ text: string }>(interaction.output_text);
+    const parsed = parseJsonSafe<{ text: string }>(smartRes.outputText);
     const text = typeof parsed.text === 'string' && parsed.text.trim().length > 0 ? parsed.text.trim() : currentText;
-    res.json({ text, modelUsed, fallbackNotice });
+    res.json({
+      text,
+      modelUsed: smartRes.modelUsed,
+      providerUsed: smartRes.providerUsed,
+      fallbackNotice: smartRes.fallbackNotice,
+      attemptedProviders: smartRes.attemptedProviders,
+    });
   } catch (err) {
     sendApiError(res, err);
   }
@@ -1893,6 +2037,17 @@ app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'API endpoint not found.', code: 'not_found' });
 });
 
+// Catch-all error handler so unexpected errors never leak stack traces in production
+app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+  const message = err instanceof Error ? err.message : 'Internal server error.';
+  console.error('[server error]', req.method, req.path, message);
+  if (req.path.startsWith('/api')) {
+    res.status(500).json({ error: 'An unexpected server error occurred.', code: 'internal_error' });
+    return;
+  }
+  res.status(500).send('Internal server error.');
+});
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
@@ -1907,8 +2062,20 @@ async function startServer() {
     const distDir = path.resolve(process.cwd(), 'dist');
     const indexHtml = path.join(distDir, 'index.html');
     if (fs.existsSync(indexHtml)) {
-      app.use(express.static(distDir));
+      app.use(
+        express.static(distDir, {
+          index: false,
+          maxAge: '1y',
+          immutable: true,
+          setHeaders: (res, filePath) => {
+            if (filePath.endsWith('.html') || filePath.endsWith('favicon.ico')) {
+              res.setHeader('Cache-Control', 'no-cache');
+            }
+          },
+        })
+      );
       app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(indexHtml);
       });
     } else {
@@ -1918,9 +2085,22 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`TemplateShift AI server listening on http://localhost:${PORT}`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`TemplateShift AI server listening on http://localhost:${PORT} (${isProd ? 'production' : 'development'})`);
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    clearInterval(pruneTimer);
+    server.close(() => {
+      process.exit(0);
+    });
+    const forceTimer = setTimeout(() => process.exit(1), 10_000);
+    forceTimer.unref?.();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer();

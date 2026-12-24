@@ -21,6 +21,7 @@ import {
   ShieldAlert,
   Sparkles,
   Trash2,
+  Unlock,
   Wand2,
   Wrench,
   X,
@@ -28,6 +29,7 @@ import {
 import type {
   AuditResult,
   DocumentPrecisionSummary,
+  EditPolicy,
   EvidenceCard,
   ExternalSimilarityReport,
   PreservationManifest,
@@ -38,8 +40,15 @@ import type {
   TextUnit,
   TopicConfig,
 } from '../types/workspace';
+import {
+  getUnitLockReason,
+  isUnitEditable,
+  type BulkUnitLockMode,
+} from '../lib/editControls';
 import { annotateDiffText, computeWordDiff, type AnnotatedDiffKind } from '../lib/diff';
 import { countWords } from '../lib/docxXml';
+import { computeDocumentSummary } from '../lib/documentStats';
+import { ReviewSummaryCard } from './ReviewSummaryCard';
 import { buildSvgMarkupString, SvgChartPreview } from '../lib/svgChartRenderer';
 import { sanitizeCsvOrFilename } from '../lib/audit';
 import { buildAiDisclosureAppendix } from '../lib/docSafety';
@@ -104,6 +113,9 @@ interface StepReviewExportProps {
   onBuildRemainingSections?: () => Promise<void>;
   onUpdateSectionChartSpec: (sectionId: string, chartSpec: SvgChartSpec | undefined) => void;
   onSaveProject: () => void;
+  editPolicy?: EditPolicy;
+  onToggleUnitLock?: (unitId: string, locked: boolean) => void;
+  onBulkUnitLockInSection?: (sectionId: string, mode: BulkUnitLockMode) => void;
 }
 
 export const StepReviewExport: React.FC<StepReviewExportProps> = ({
@@ -146,9 +158,12 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
   onBuildRemainingSections,
   onUpdateSectionChartSpec,
   onSaveProject,
+  editPolicy,
+  onToggleUnitLock,
+  onBulkUnitLockInSection,
 }) => {
   const [viewMode, setViewMode] = useState<ReviewViewMode>('side-by-side');
-  const [unitFilter, setUnitFilter] = useState<'all' | 'flagged'>('all');
+  const [unitFilter, setUnitFilter] = useState<'all' | 'flagged' | 'editable' | 'locked'>('all');
   const [rewritingUnitId, setRewritingUnitId] = useState<string | null>(null);
   const [unitActionError, setUnitActionError] = useState<string | null>(null);
   const [auditPanel, setAuditPanel] = useState<'none' | 'leakages' | 'actions'>('none');
@@ -205,6 +220,11 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
     return inspectDocumentFormatCompliance(template, formatPresetId);
   }, [template, formatPresetId]);
 
+  const summaryStats = useMemo(() => {
+    if (!template) return null;
+    return computeDocumentSummary(template, rewrittenTexts);
+  }, [template, rewrittenTexts]);
+
   const activeSection = useMemo(() => {
     if (!template || template.sections.length === 0) return null;
     return template.sections.find((s) => s.id === selectedSectionId) ?? template.sections[0];
@@ -222,9 +242,16 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
   );
 
   const visibleUnits = useMemo(() => {
-    if (unitFilter === 'all' || !precisionSummary) return activeUnits;
-    return activeUnits.filter((u) => precisionSummary.byUnit[u.id]?.status === 'flagged');
-  }, [activeUnits, unitFilter, precisionSummary]);
+    if (unitFilter === 'all') return activeUnits;
+    if (unitFilter === 'flagged') {
+      if (!precisionSummary) return activeUnits;
+      return activeUnits.filter((u) => precisionSummary.byUnit[u.id]?.status === 'flagged');
+    }
+    if (unitFilter === 'editable') {
+      return activeUnits.filter((u) => isUnitEditable(u, activeSection, editPolicy));
+    }
+    return activeUnits.filter((u) => !isUnitEditable(u, activeSection, editPolicy));
+  }, [activeUnits, unitFilter, precisionSummary, activeSection, editPolicy]);
 
   const handleRewriteUnitClick = async (unitId: string) => {
     if (!onRewriteSingleUnit) return;
@@ -779,6 +806,9 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
             {errorMessage}
           </div>
         )}
+
+        {/* Document Summary Card */}
+        {summaryStats && <ReviewSummaryCard stats={summaryStats} />}
 
         {/* Export Disclosure Toggle */}
         {onToggleAiDisclosure && (
@@ -1543,8 +1573,46 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
           </section>
         )}
 
-        {/* Bulk Precision Remediation Bar */}
-        {precisionSummary && precisionSummary.flaggedCount > 0 && (
+        {/* Bulk Precision Remediation / Status Bar */}
+        {precisionSummary && precisionSummary.flaggedCount === 0 && (
+          <section className="px-4 py-3 rounded-xl bg-emerald-50/70 border border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-900">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700" aria-hidden="true" />
+              <span>
+                <strong>Precision Check:</strong>{' '}
+                {precisionSummary.verifiedCount > 0
+                  ? `${precisionSummary.verifiedCount} edited paragraph${precisionSummary.verifiedCount === 1 ? '' : 's'} checked · 0 unverified figures or citations flagged.`
+                  : '0 flagged paragraphs · edit any paragraph to run live unverified figure and citation checks.'}
+              </span>
+            </div>
+            <span className="text-[11px] text-emerald-800 tabular-nums">
+              {precisionSummary.keptOriginalCount} kept original
+            </span>
+          </section>
+        )}
+
+        {precisionSummary && precisionSummary.flaggedCount > 0 && (() => {
+          const fc = precisionSummary.flagCountsByKind;
+          const summaryParts: string[] = [];
+          if (fc.ungrounded_number > 0) {
+            summaryParts.push(`${fc.ungrounded_number} unverified figure${fc.ungrounded_number === 1 ? '' : 's'}`);
+          }
+          if (fc.unverified_citation > 0) {
+            summaryParts.push(`${fc.unverified_citation} unverified citation${fc.unverified_citation === 1 ? '' : 's'}`);
+          }
+          if (fc.length_drift > 0) {
+            summaryParts.push(`${fc.length_drift} length drift`);
+          }
+          if (fc.placeholder > 0) {
+            summaryParts.push(`${fc.placeholder} placeholder${fc.placeholder === 1 ? '' : 's'}`);
+          }
+          if (fc.dropped_entity > 0) {
+            summaryParts.push(`${fc.dropped_entity} dropped locked name${fc.dropped_entity === 1 ? '' : 's'}`);
+          }
+          if (fc.script_lost > 0) {
+            summaryParts.push(`${fc.script_lost} script alert${fc.script_lost === 1 ? '' : 's'}`);
+          }
+          return (
           <section className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs text-amber-950">
             <div className="flex items-start gap-2.5">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
@@ -1553,17 +1621,8 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                   {precisionSummary.flaggedCount} paragraph{precisionSummary.flaggedCount === 1 ? '' : 's'} flagged by Precision Check
                 </div>
                 <div className="text-[11px] text-amber-900/90 tabular-nums">
-                  {precisionSummary.flagCountsByKind.ungrounded_number > 0
-                    ? `${precisionSummary.flagCountsByKind.ungrounded_number} unverified figures · `
-                    : ''}
-                  {precisionSummary.flagCountsByKind.unverified_citation > 0
-                    ? `${precisionSummary.flagCountsByKind.unverified_citation} unverified citations · `
-                    : ''}
-                  {precisionSummary.flagCountsByKind.length_drift > 0
-                    ? `${precisionSummary.flagCountsByKind.length_drift} length drift · `
-                    : ''}
-                  {precisionSummary.flagCountsByKind.placeholder > 0
-                    ? `${precisionSummary.flagCountsByKind.placeholder} placeholders`
+                  {summaryParts.length > 0
+                    ? `${summaryParts.join(' · ')} · Review or fix flagged items in bulk below.`
                     : 'Review or fix flagged items in bulk below.'}
                 </div>
               </div>
@@ -1607,7 +1666,8 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
               )}
             </div>
           </section>
-        )}
+          );
+        })()}
 
         {/* View Mode Switcher + Triage Filter + Quick Section Rewrite Actions */}
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1635,8 +1695,8 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
               ))}
             </div>
 
-            {viewMode !== 'a4-preview' && precisionSummary && (
-              <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg" role="group" aria-label="Filter units by precision status">
+            {viewMode !== 'a4-preview' && (
+              <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg" role="group" aria-label="Filter units by status">
                 <button
                   type="button"
                   onClick={() => setUnitFilter('all')}
@@ -1646,18 +1706,42 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  All Units
+                  All ({activeUnits.length})
                 </button>
+                {precisionSummary && (
+                  <button
+                    type="button"
+                    onClick={() => setUnitFilter('flagged')}
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap tabular-nums ts-transition ${
+                      unitFilter === 'flagged'
+                        ? 'bg-amber-50 text-amber-900 shadow-sm border border-amber-200'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Flagged ({precisionSummary.flaggedCount})
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => setUnitFilter('flagged')}
+                  onClick={() => setUnitFilter('editable')}
                   className={`px-2.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap tabular-nums ts-transition ${
-                    unitFilter === 'flagged'
-                      ? 'bg-amber-50 text-amber-900 shadow-sm border border-amber-200'
+                    unitFilter === 'editable'
+                      ? 'bg-white text-emerald-800 shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Flagged Only ({precisionSummary.flaggedCount})
+                  Editable ({activeUnits.filter((u) => isUnitEditable(u, activeSection, editPolicy)).length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUnitFilter('locked')}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap tabular-nums ts-transition ${
+                    unitFilter === 'locked'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Locked ({activeUnits.filter((u) => !isUnitEditable(u, activeSection, editPolicy)).length})
                 </button>
               </div>
             )}
@@ -1665,6 +1749,38 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
 
           {activeSection && viewMode !== 'a4-preview' && (
             <div className="flex flex-wrap items-center gap-2">
+              {onBulkUnitLockInSection && (
+                <div className="inline-flex flex-wrap items-center gap-1 mr-1">
+                  <button
+                    type="button"
+                    onClick={() => onBulkUnitLockInSection(activeSection.id, 'lock_headings')}
+                    className="px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-md hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    Lock Headings
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onBulkUnitLockInSection(activeSection.id, 'lock_table_cells')}
+                    className="px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-md hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    Lock Tables
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onBulkUnitLockInSection(activeSection.id, 'lock_all')}
+                    className="px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-md hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    Lock Section
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onBulkUnitLockInSection(activeSection.id, 'unlock_all')}
+                    className="px-2 py-1.5 text-[11px] font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-md hover:bg-indigo-100 whitespace-nowrap"
+                  >
+                    Unlock Section
+                  </button>
+                </div>
+              )}
               <button
                 type="button"
                 onClick={openFlowchartEditor}
@@ -1950,7 +2066,11 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                 {visibleUnits.length === 0 ? (
                   <div className="p-8 text-center space-y-3">
                     <p className="text-sm text-slate-600">
-                      No flagged paragraphs in this section.
+                      {unitFilter === 'flagged'
+                        ? 'No flagged paragraphs in this section.'
+                        : unitFilter === 'editable'
+                        ? 'No editable paragraphs in this section.'
+                        : 'No locked paragraphs in this section.'}
                     </p>
                     <div className="flex flex-wrap items-center justify-center gap-2">
                       {precisionSummary && precisionSummary.flaggedUnitIds.length > 0 && (
@@ -1986,6 +2106,18 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                     : undefined;
                   const unitPrecision = precisionSummary?.byUnit[unit.id];
                   const isFlagged = unitPrecision?.status === 'flagged';
+                  const lockReason = getUnitLockReason(unit, activeSection, editPolicy);
+                  const isUnitLocked = lockReason !== null;
+                  const lockReasonLabel =
+                    lockReason === 'unit_locked'
+                      ? 'Locked'
+                      : lockReason === 'section_locked' || lockReason === 'section_sensitive_locked'
+                      ? 'Section Locked'
+                      : lockReason === 'kind_disabled'
+                      ? 'Type Protected'
+                      : lockReason === 'frozen_phrase'
+                      ? 'Frozen Phrase'
+                      : null;
 
                   return (
                     <div
@@ -2041,7 +2173,37 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                               ? ` (${unitPrecision.driftPercent > 0 ? '+' : ''}${unitPrecision.driftPercent}%)`
                               : ''}
                           </span>
-                          {changed && (
+                          {lockReasonLabel && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-700">
+                              <Lock className="w-3 h-3 text-slate-500" aria-hidden="true" />
+                              <span>{lockReasonLabel}</span>
+                            </span>
+                          )}
+                          {onToggleUnitLock && (
+                            <button
+                              type="button"
+                              onClick={() => onToggleUnitLock(unit.id, !unit.locked)}
+                              aria-label={unit.locked ? `Unlock ${unit.id}` : `Lock ${unit.id}`}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium ts-transition ${
+                                unit.locked
+                                  ? 'bg-slate-800 text-white border-slate-800 hover:bg-slate-700'
+                                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                              }`}
+                            >
+                              {unit.locked ? (
+                                <>
+                                  <Unlock className="w-3 h-3" aria-hidden="true" />
+                                  <span>Unlock</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Lock className="w-3 h-3" aria-hidden="true" />
+                                  <span>Lock</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                          {changed && !isUnitLocked && (
                             <button
                               type="button"
                               onClick={() => onResetUnit(unit.id)}
@@ -2064,7 +2226,7 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                               </div>
                             ))}
                           </div>
-                          {!unit.locked && (
+                          {!isUnitLocked && (
                             <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-amber-200/70">
                               <button
                                 type="button"
@@ -2117,7 +2279,7 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                           <textarea
                             value={nextText}
                             onChange={(e) => onEditUnitText(unit.id, e.target.value)}
-                            disabled={unit.locked}
+                            disabled={isUnitLocked}
                             aria-label={`Edited text for ${unit.id}`}
                             rows={Math.max(2, Math.min(10, Math.ceil(nextText.length / 72)))}
                             className="w-full p-3 rounded-lg bg-white border border-slate-300 text-sm text-slate-900 leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-600/25 focus:border-indigo-600 disabled:bg-slate-100 resize-y"
@@ -2175,7 +2337,7 @@ export const StepReviewExport: React.FC<StepReviewExportProps> = ({
                               <span className="font-semibold">
                                 Overlapping phrasing detected ({unitSim.topSourceName}):
                               </span>
-                              {onParaphraseUnit && !unit.locked && (
+                              {onParaphraseUnit && !isUnitLocked && (
                                 <button
                                   type="button"
                                   disabled={paraphrasingUnitId === unit.id}

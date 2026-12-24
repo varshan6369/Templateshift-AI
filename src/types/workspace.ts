@@ -40,6 +40,48 @@ export interface AvailableModelInfo {
   isImageModel?: boolean;
 }
 
+export type AiProviderId =
+  | 'gemini'
+  | 'openai'
+  | 'groq'
+  | 'openrouter'
+  | 'anthropic'
+  | 'local'
+  | 'custom';
+
+export type FallbackStrategy = 'smart' | 'priority' | 'cost' | 'round_robin';
+
+export interface ProviderHealthSnapshot {
+  id: AiProviderId;
+  displayName: string;
+  envHint: string;
+  configured: boolean;
+  keyCount: number;
+  defaultModel: string;
+  baseUrlHint?: string;
+  costTier: 'free' | 'low' | 'standard';
+  status: 'healthy' | 'degraded' | 'cooldown' | 'unconfigured';
+  avgLatencyMs: number | null;
+  successCount: number;
+  failureCount: number;
+  cooldownRemainingSec: number;
+  lastErrorKind?: string;
+  lastModel?: string;
+}
+
+export interface AiRoutingPreferences {
+  strategy: FallbackStrategy;
+  providerOrder: AiProviderId[];
+  disabledProviders: AiProviderId[];
+}
+
+export interface EditPolicy {
+  allowedUnitKinds: Record<UnitKind, boolean>;
+  preserveNumbersVerbatim: boolean;
+  preserveCitationsVerbatim: boolean;
+  frozenPhrases: string[];
+}
+
 export interface TextUnit {
   id: string;
   sourceFile: string;
@@ -453,6 +495,7 @@ export interface SessionProject {
   includeBibliography?: boolean;
   includeAiDisclosure?: boolean;
   externalSimilarityReport?: ExternalSimilarityReport | null;
+  editPolicy?: EditPolicy;
   activeStep: WorkflowStep;
   logs: LogEntry[];
 }

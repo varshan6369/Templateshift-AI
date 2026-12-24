@@ -15,8 +15,15 @@ import {
   Upload,
 } from 'lucide-react';
 import { PdfSnipModal } from './PdfSnipModal';
+import { EditScopeControls } from './EditScopeControls';
+import {
+  computeEditabilityStats,
+  isUnitEditable,
+  type BulkSectionLockPreset,
+} from '../lib/editControls';
 import type {
   BannedTerm,
+  EditPolicy,
   LockedEntity,
   PreservationManifest,
   SensitiveAction,
@@ -40,6 +47,9 @@ interface StepManifestProps {
   onUpdateSectionAction: (sectionId: string, action: SensitiveAction) => void;
   onToggleSectionKeepOriginal: (sectionId: string, keep: boolean) => void;
   onLockAllSensitiveSections?: () => void;
+  onBulkSectionLock?: (preset: BulkSectionLockPreset) => void;
+  editPolicy?: EditPolicy;
+  onChangeEditPolicy?: (next: EditPolicy) => void;
   onOpenManifestLibrary?: () => void;
   onTogglePdfPageKeepOriginal: (pageNumber: number) => void;
   onAddSnippedAsset: (asset: VisualAsset) => void;
@@ -58,6 +68,9 @@ export const StepManifest: React.FC<StepManifestProps> = ({
   onUpdateSectionAction,
   onToggleSectionKeepOriginal,
   onLockAllSensitiveSections,
+  onBulkSectionLock,
+  editPolicy,
+  onChangeEditPolicy,
   onOpenManifestLibrary,
   onTogglePdfPageKeepOriginal,
   onAddSnippedAsset,
@@ -68,6 +81,8 @@ export const StepManifest: React.FC<StepManifestProps> = ({
   const [newBanned, setNewBanned] = useState('');
   const [snipModalOpen, setSnipModalOpen] = useState(false);
   const [snipInitialPage, setSnipInitialPage] = useState<number>(1);
+  const [sectionSearch, setSectionSearch] = useState('');
+  const [sectionFilter, setSectionFilter] = useState<'all' | 'editable' | 'locked' | 'sensitive'>('all');
 
   if (!template) {
     return (
@@ -196,6 +211,14 @@ export const StepManifest: React.FC<StepManifestProps> = ({
         <div role="alert" className="p-4 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800">
           {errorMessage}
         </div>
+      )}
+
+      {editPolicy && onChangeEditPolicy && (
+        <EditScopeControls
+          policy={editPolicy}
+          stats={computeEditabilityStats(template, editPolicy)}
+          onChangePolicy={onChangeEditPolicy}
+        />
       )}
 
       {!manifest && !isGenerating && (
@@ -631,75 +654,168 @@ export const StepManifest: React.FC<StepManifestProps> = ({
               </div>
             )}
 
+            {/* Bulk Section Lock Controls & Filter */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 pt-2 border-t border-slate-100">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="search"
+                  value={sectionSearch}
+                  onChange={(e) => setSectionSearch(e.target.value)}
+                  placeholder="Filter sections..."
+                  aria-label="Filter sections"
+                  className="px-2.5 py-1.5 text-xs text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-600/20 focus:border-indigo-600"
+                />
+                <div className="inline-flex items-center gap-0.5 p-0.5 bg-slate-100 rounded-md" role="group" aria-label="Filter sections by lock status">
+                  {(['all', 'editable', 'locked', 'sensitive'] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setSectionFilter(f)}
+                      className={`px-2 py-1 text-[11px] font-medium rounded capitalize ${
+                        sectionFilter === f
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {onBulkSectionLock && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onBulkSectionLock('lock_front_matter')}
+                    className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    Lock Front Matter
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onBulkSectionLock('lock_references')}
+                    className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    Lock References
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onBulkSectionLock('lock_headers_footers')}
+                    className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    Lock Headers/Footers
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onBulkSectionLock('lock_all')}
+                    className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    Lock All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onBulkSectionLock('unlock_all')}
+                    className="px-2 py-1 text-[11px] font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 rounded hover:bg-indigo-100 whitespace-nowrap"
+                  >
+                    Unlock All
+                  </button>
+                </div>
+              )}
+            </div>
+
             {/* Ordered Sections Table — Every section can be toggled Keep Original Unchanged */}
-            <div className="overflow-x-auto pt-2">
+            <div className="overflow-x-auto pt-1">
               <table className="w-full text-left border-collapse text-sm">
                 <thead>
                   <tr className="border-b border-slate-200 text-xs font-semibold text-slate-600">
                     <th className="py-2.5 pr-4">Section</th>
                     <th className="py-2.5 px-3">Type</th>
+                    <th className="py-2.5 px-3 text-right">Editable Units</th>
                     <th className="py-2.5 px-3 text-right">Pages</th>
                     <th className="py-2.5 px-3 text-right">Words</th>
                     <th className="py-2.5 pl-3">Handling Policy</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {template.sections.map((sec) => {
-                    const frozen = Boolean(
-                      sec.keepOriginalUnchanged || (sec.sensitive && sec.sensitiveAction === 'keep_original')
-                    );
-                    return (
-                      <tr key={sec.id} className="hover:bg-slate-50/70">
-                        <td className="py-2.5 pr-4">
-                          <div className="font-medium text-slate-900">{sec.title}</div>
-                          {sec.sensitiveReason && (
-                            <div className="mt-0.5 flex items-center gap-1 text-xs text-amber-800">
-                              <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                              <span>{sec.sensitiveReason}</span>
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-xs text-slate-600 whitespace-nowrap">
-                          {sec.kind.replace(/_/g, ' ')}
-                        </td>
-                        <td className="py-2.5 px-3 text-xs text-slate-600 text-right tabular-nums whitespace-nowrap">
-                          {sec.pageStart === sec.pageEnd ? `${sec.pageStart}` : `${sec.pageStart}–${sec.pageEnd}`}
-                        </td>
-                        <td className="py-2.5 px-3 text-xs text-slate-600 text-right tabular-nums whitespace-nowrap">
-                          {sec.wordCount.toLocaleString()}
-                        </td>
-                        <td className="py-2.5 pl-3 whitespace-nowrap">
-                          <div className="flex items-center gap-3">
-                            {sec.sensitive && (
-                              <select
-                                value={sec.sensitiveAction || 'keep_original'}
-                                onChange={(e) =>
-                                  onUpdateSectionAction(sec.id, e.target.value as SensitiveAction)
-                                }
-                                aria-label={`Handling policy for ${sec.title}`}
-                                className="text-xs text-slate-800 bg-white border border-slate-300 rounded-md px-2 py-1"
-                              >
-                                <option value="keep_original">Keep original</option>
-                                <option value="replace_placeholder">Mark as Placeholder</option>
-                                <option value="upload_replacement">Use my real data</option>
-                              </select>
+                  {template.sections
+                    .filter((sec) => {
+                      const q = sectionSearch.trim().toLowerCase();
+                      if (q && !sec.title.toLowerCase().includes(q) && !sec.kind.toLowerCase().includes(q)) {
+                        return false;
+                      }
+                      const frozen = Boolean(
+                        sec.keepOriginalUnchanged || (sec.sensitive && sec.sensitiveAction === 'keep_original')
+                      );
+                      if (sectionFilter === 'editable') return !frozen;
+                      if (sectionFilter === 'locked') return frozen;
+                      if (sectionFilter === 'sensitive') return Boolean(sec.sensitive);
+                      return true;
+                    })
+                    .map((sec) => {
+                      const frozen = Boolean(
+                        sec.keepOriginalUnchanged || (sec.sensitive && sec.sensitiveAction === 'keep_original')
+                      );
+                      const secUnits = template.units.filter((u) => u.sectionId === sec.id);
+                      const editableCount = secUnits.filter((u) => isUnitEditable(u, sec, editPolicy)).length;
+                      return (
+                        <tr key={sec.id} className="hover:bg-slate-50/70">
+                          <td className="py-2.5 pr-4">
+                            <div className="font-medium text-slate-900">{sec.title}</div>
+                            {sec.sensitiveReason && (
+                              <div className="mt-0.5 flex items-center gap-1 text-xs text-amber-800">
+                                <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                                <span>{sec.sensitiveReason}</span>
+                              </div>
                             )}
-                            <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={frozen}
-                                onChange={(e) =>
-                                  onToggleSectionKeepOriginal(sec.id, e.target.checked)
-                                }
-                                className="w-3.5 h-3.5 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
-                              />
-                              <span>{frozen ? 'Kept Unchanged' : 'Keep Original Unchanged'}</span>
-                            </label>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                          </td>
+                          <td className="py-2.5 px-3 text-xs text-slate-600 whitespace-nowrap">
+                            {sec.kind.replace(/_/g, ' ')}
+                          </td>
+                          <td className="py-2.5 px-3 text-xs text-right tabular-nums whitespace-nowrap text-slate-600">
+                            <span className={editableCount === 0 ? 'text-slate-400' : 'text-emerald-700 font-medium'}>
+                              {editableCount}
+                            </span>
+                            {' / '}
+                            {secUnits.length}
+                          </td>
+                          <td className="py-2.5 px-3 text-xs text-slate-600 text-right tabular-nums whitespace-nowrap">
+                            {sec.pageStart === sec.pageEnd ? `${sec.pageStart}` : `${sec.pageStart}–${sec.pageEnd}`}
+                          </td>
+                          <td className="py-2.5 px-3 text-xs text-slate-600 text-right tabular-nums whitespace-nowrap">
+                            {sec.wordCount.toLocaleString()}
+                          </td>
+                          <td className="py-2.5 pl-3 whitespace-nowrap">
+                            <div className="flex items-center gap-3">
+                              {sec.sensitive && (
+                                <select
+                                  value={sec.sensitiveAction || 'keep_original'}
+                                  onChange={(e) =>
+                                    onUpdateSectionAction(sec.id, e.target.value as SensitiveAction)
+                                  }
+                                  aria-label={`Handling policy for ${sec.title}`}
+                                  className="text-xs text-slate-800 bg-white border border-slate-300 rounded-md px-2 py-1"
+                                >
+                                  <option value="keep_original">Keep original</option>
+                                  <option value="replace_placeholder">Mark as Placeholder</option>
+                                  <option value="upload_replacement">Use my real data</option>
+                                </select>
+                              )}
+                              <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={frozen}
+                                  onChange={(e) =>
+                                    onToggleSectionKeepOriginal(sec.id, e.target.checked)
+                                  }
+                                  className="w-3.5 h-3.5 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+                                />
+                                <span>{frozen ? 'Kept Unchanged' : 'Keep Original Unchanged'}</span>
+                              </label>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                 </tbody>
               </table>
             </div>
